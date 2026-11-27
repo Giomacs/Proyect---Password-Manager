@@ -1,3 +1,4 @@
+using PasswordManager.Core.Auditing;
 using System.Security.Cryptography;
 using PasswordManager.Core.Models;
 using PasswordManager.Core.Security;
@@ -14,6 +15,7 @@ public sealed class VaultRepository
 {
     private readonly VaultFileStore _store;
     private readonly AuthenticationStateStore _authentication;
+    internal SecurityAuditLog Audit { get; }
     private bool _enrollmentSeen;
 
     public VaultRepository() : this(new VaultFileStore()) { }
@@ -25,6 +27,7 @@ public sealed class VaultRepository
     {
         _store = store;
         _authentication = new AuthenticationStateStore(store);
+        Audit = new SecurityAuditLog(store.Folder);
         _enrollmentSeen = !store.CanCreate;
     }
 
@@ -59,7 +62,8 @@ public sealed class VaultRepository
 
     public UnlockedVault CreateNew(ReadOnlySpan<char> masterPassword, ReadOnlySpan<char> alternativePassword)
     {
-        DecoyVaultFactory.ValidatePasswords(masterPassword, alternativePassword);
+        try { DecoyVaultFactory.ValidatePasswords(masterPassword, alternativePassword); }
+        catch (ArgumentException) { Audit.Record(SecurityEvent.ValidationFailure); throw; }
         return CreateNewWithParameters(masterPassword, Argon2idKeyDerivation.CreateParameters(), alternativePassword);
     }
 
@@ -71,9 +75,13 @@ public sealed class VaultRepository
     internal UnlockedVault CreateNewWithParameters(
         ReadOnlySpan<char> masterPassword, VaultKdfParameters parameters, ReadOnlySpan<char> alternativePassword = default)
     {
-        if (!alternativePassword.IsEmpty) DecoyVaultFactory.ValidatePasswords(masterPassword, alternativePassword);
-        if (!CredentialValidator.ValidateNewMasterPassword(masterPassword).IsValid)
-            throw new ArgumentException("Invalid master password.", nameof(masterPassword));
+        try
+        {
+            if (!alternativePassword.IsEmpty) DecoyVaultFactory.ValidatePasswords(masterPassword, alternativePassword);
+            if (!CredentialValidator.ValidateNewMasterPassword(masterPassword).IsValid)
+                throw new ArgumentException("Invalid master password.", nameof(masterPassword));
+        }
+        catch (ArgumentException) { Audit.Record(SecurityEvent.ValidationFailure); throw; }
 
         FileStream? heldLock = null;
         byte[] vaultKey = Array.Empty<byte>();
@@ -113,7 +121,14 @@ public sealed class VaultRepository
             var opened = new UnlockedVault(_store, heldLock, vaultKey, stamp, _authentication, authFingerprint);
             heldLock = null;
             vaultKey = Array.Empty<byte>();
+            Audit.Record(SecurityEvent.VaultCreated);
             return opened;
+        }
+        catch (Exception ex)
+        {
+            CryptographicOperations.ZeroMemory(vaultKey);
+            Audit.Record(SecurityErrorPolicy.Classify(ex));
+            throw;
         }
         finally
         {
@@ -133,7 +148,8 @@ public sealed class VaultRepository
 
     internal UnlockedVault ConfigureAlternative(ReadOnlySpan<char> masterPassword, ReadOnlySpan<char> alternativePassword, ISessionClock clock)
     {
-        DecoyVaultFactory.ValidatePasswords(masterPassword, alternativePassword);
+        try { DecoyVaultFactory.ValidatePasswords(masterPassword, alternativePassword); }
+        catch (ArgumentException) { Audit.Record(SecurityEvent.ValidationFailure); throw; }
         return OpenCore(masterPassword, clock, alternativePassword);
     }
 
@@ -142,6 +158,7 @@ public sealed class VaultRepository
         FileStream? heldLock = null;
         byte[] vaultKey = Array.Empty<byte>();
         bool decoy = false;
+        bool throttled = false;
         VaultFileDocument? configure = null;
         try
         {
@@ -156,7 +173,7 @@ public sealed class VaultRepository
                 binding = AuthenticationStateStore.Binding(document);
                 AuthenticationState state = _authentication.Read(binding);
                 if (state.Remaining(clock.UtcNow) > TimeSpan.Zero)
-                    throw new InvalidOperationException("Unlock is temporarily unavailable.");
+                { throttled = true; throw new InvalidOperationException("Unlock is temporarily unavailable."); }
                 // Migrate old enrollment before the first charged attempt.
                 // EnsureEnrollment is deferred until the read handle is closed below.
                 stamp = snapshot.Stamp;
@@ -165,7 +182,7 @@ public sealed class VaultRepository
             AuthenticationState current = _authentication.Read(binding);
             DateTimeOffset attemptTime = clock.UtcNow;
             if (current.Remaining(attemptTime) > TimeSpan.Zero)
-                throw new InvalidOperationException("Unlock is temporarily unavailable.");
+            { throttled = true; throw new InvalidOperationException("Unlock is temporarily unavailable."); }
             AuthenticationState charged = current.Charge(attemptTime);
             _authentication.Write(charged, binding);
             _store.EnablePersistentAuthentication();
@@ -212,7 +229,14 @@ public sealed class VaultRepository
             var opened = new UnlockedVault(_store, heldLock, vaultKey, stamp, _authentication, authFingerprint, decoy);
             heldLock = null;
             vaultKey = Array.Empty<byte>();
+            Audit.Record(SecurityEvent.AuthSuccess);
             return opened;
+        }
+        catch (Exception ex)
+        {
+            CryptographicOperations.ZeroMemory(vaultKey);
+            Audit.Record(throttled ? SecurityEvent.AuthThrottled : SecurityErrorPolicy.Classify(ex, authentication: true));
+            throw;
         }
         finally
         {

@@ -1,3 +1,4 @@
+using PasswordManager.Core.Auditing;
 using System.Security.Cryptography;
 using PasswordManager.Core.Models;
 using PasswordManager.Core.Security;
@@ -28,6 +29,7 @@ public sealed class VaultSessionManager : IDisposable
     private long _lastActivity;
     private VaultLockReason _lastLockReason = VaultLockReason.None;
     private bool _disposed;
+    private bool _retryStateErrorReported;
 
     /// <summary>
     /// Production session. Uses the fixed per-user vault location and a
@@ -54,6 +56,7 @@ public sealed class VaultSessionManager : IDisposable
         ValidateTimeout(inactivityTimeout);
         _inactivityTimeout = inactivityTimeout;
         _watchFileChanges = startBackgroundTimer && watchFileChanges;
+        _repository.Audit.Record(SecurityEvent.SessionStarted);
 
         if (startBackgroundTimer)
         {
@@ -64,6 +67,11 @@ public sealed class VaultSessionManager : IDisposable
                 period: TimeSpan.FromMilliseconds(250));
         }
     }
+
+    public bool AuditHealthy => _repository.Audit.Healthy;
+
+    public void ReportValidationFailure() => _repository.Audit.Record(SecurityEvent.ValidationFailure);
+    public void ReportUnexpectedFailure() => _repository.Audit.Record(SecurityEvent.OperationFailure);
 
     public bool VaultExists
     {
@@ -141,7 +149,20 @@ public sealed class VaultSessionManager : IDisposable
             lock (_gate)
             {
                 EnsureNotDisposed();
-                return _vault is not null ? TimeSpan.Zero : _repository.UnlockRetryAfter(_clock.UtcNow);
+                try
+                {
+                    TimeSpan delay = _vault is not null ? TimeSpan.Zero : _repository.UnlockRetryAfter(_clock.UtcNow);
+                    _retryStateErrorReported = false;
+                    return delay;
+                }
+                catch (Exception ex)
+                {
+                    // The UI polls this property every second. Record a failure once per episode.
+                    if (!_retryStateErrorReported)
+                        _repository.Audit.Record(SecurityErrorPolicy.Classify(ex));
+                    _retryStateErrorReported = true;
+                    throw;
+                }
             }
         }
     }
@@ -247,11 +268,12 @@ public sealed class VaultSessionManager : IDisposable
             {
                 IReadOnlyList<VaultEntrySummary> result = vault.ListEntries();
                 MarkActivity();
+                _repository.Audit.Record(SecurityEvent.RecordsListed);
                 return result;
             }
-            catch (Exception ex) when (IsIntegrityError(ex))
+            catch (Exception ex)
             {
-                LockCore(VaultLockReason.IntegrityFailure);
+                HandleOperationFailure(ex);
                 throw;
             }
         }
@@ -270,11 +292,12 @@ public sealed class VaultSessionManager : IDisposable
             {
                 CredentialInput result = vault.GetCredential(id);
                 MarkActivity();
+                _repository.Audit.Record(SecurityEvent.SecretAccessed);
                 return result;
             }
-            catch (Exception ex) when (IsIntegrityError(ex))
+            catch (Exception ex)
             {
-                LockCore(VaultLockReason.IntegrityFailure);
+                HandleOperationFailure(ex);
                 throw;
             }
         }
@@ -289,11 +312,12 @@ public sealed class VaultSessionManager : IDisposable
             {
                 CredentialInput result = vault.GetCredentialMetadata(id);
                 MarkActivity();
+                _repository.Audit.Record(SecurityEvent.MetadataAccessed);
                 return result;
             }
-            catch (Exception ex) when (IsIntegrityError(ex))
+            catch (Exception ex)
             {
-                LockCore(VaultLockReason.IntegrityFailure);
+                HandleOperationFailure(ex);
                 throw;
             }
         }
@@ -308,10 +332,11 @@ public sealed class VaultSessionManager : IDisposable
             {
                 vault.UsePassword(id, consumer);
                 MarkActivity();
+                _repository.Audit.Record(SecurityEvent.SecretAccessed);
             }
-            catch (Exception ex) when (IsIntegrityError(ex))
+            catch (Exception ex)
             {
-                LockCore(VaultLockReason.IntegrityFailure);
+                HandleOperationFailure(ex);
                 throw;
             }
         }
@@ -331,12 +356,13 @@ public sealed class VaultSessionManager : IDisposable
             UnlockedVault vault = RequireUnlocked();
             Guid id;
             try { id = vault.AddCredential(input, password); }
-            catch (Exception ex) when (IsIntegrityError(ex))
+            catch (Exception ex)
             {
-                LockCore(VaultLockReason.IntegrityFailure);
+                HandleOperationFailure(ex);
                 throw;
             }
             MarkActivity();
+            _repository.Audit.Record(SecurityEvent.RecordCreated);
             return id;
         }
     }
@@ -353,14 +379,15 @@ public sealed class VaultSessionManager : IDisposable
             try
             {
                 if (!vault.UpdateCredential(id, input, password, keepExistingPassword))
-                    return false;
+                { _repository.Audit.Record(SecurityEvent.AccessDenied); return false; }
             }
-            catch (Exception ex) when (IsIntegrityError(ex))
+            catch (Exception ex)
             {
-                LockCore(VaultLockReason.IntegrityFailure);
+                HandleOperationFailure(ex);
                 throw;
             }
             MarkActivity();
+            _repository.Audit.Record(SecurityEvent.RecordUpdated);
             return true;
         }
     }
@@ -372,14 +399,15 @@ public sealed class VaultSessionManager : IDisposable
             UnlockedVault vault = RequireUnlocked();
             try
             {
-                if (!vault.DeleteCredential(id)) return false;
+                if (!vault.DeleteCredential(id)) { _repository.Audit.Record(SecurityEvent.AccessDenied); return false; }
             }
-            catch (Exception ex) when (IsIntegrityError(ex))
+            catch (Exception ex)
             {
-                LockCore(VaultLockReason.IntegrityFailure);
+                HandleOperationFailure(ex);
                 throw;
             }
             MarkActivity();
+            _repository.Audit.Record(SecurityEvent.RecordDeleted);
             return true;
         }
     }
@@ -392,6 +420,7 @@ public sealed class VaultSessionManager : IDisposable
             _disposed = true;
             _timer?.Dispose();
             LockCore(VaultLockReason.Disposed);
+            _repository.Audit.Record(SecurityEvent.SessionClosed);
         }
         GC.SuppressFinalize(this);
     }
@@ -415,8 +444,17 @@ public sealed class VaultSessionManager : IDisposable
         MarkActivity();
     }
 
-    private static bool IsIntegrityError(Exception ex) => ex is CryptographicException
-        or InvalidDataException or IOException or UnauthorizedAccessException or System.Security.SecurityException;
+    private void HandleOperationFailure(Exception error)
+    {
+        // Fail closed on integrity and unexpected failures, not ordinary bad input/unknown IDs.
+        if (SecurityErrorPolicy.IsIntegrityError(error) || !SecurityErrorPolicy.IsExpected(error))
+        {
+            LockCore(VaultLockReason.IntegrityFailure);
+            if (SecurityErrorPolicy.Classify(error) != SecurityEvent.IntegrityFailure)
+                _repository.Audit.Record(SecurityErrorPolicy.Classify(error));
+        }
+        else _repository.Audit.Record(SecurityErrorPolicy.Classify(error));
+    }
 
     private void StartWatcher()
     {
@@ -476,7 +514,9 @@ public sealed class VaultSessionManager : IDisposable
     {
         EnsureNotDisposed();
         ExpireIfIdle();
-        return _vault ?? throw new InvalidOperationException("The vault is locked.");
+        if (_vault is null)
+        { _repository.Audit.Record(SecurityEvent.AccessDenied); throw new InvalidOperationException("The vault is locked."); }
+        return _vault;
     }
 
     private void RequireLocked()
@@ -484,7 +524,7 @@ public sealed class VaultSessionManager : IDisposable
         EnsureNotDisposed();
         ExpireIfIdle();
         if (_vault is not null)
-            throw new InvalidOperationException("The vault is already unlocked.");
+        { _repository.Audit.Record(SecurityEvent.AccessDenied); throw new InvalidOperationException("The vault is already unlocked."); }
     }
 
     private void MarkActivity()
@@ -504,10 +544,20 @@ public sealed class VaultSessionManager : IDisposable
         FileSystemWatcher? watcher = _watcher;
         _watcher = null;
         // Never allow a cleanup exception to escape a filesystem callback.
+        bool cleanupFailed = false;
         try { watcher?.Dispose(); }
-        catch (Exception) { }
-        try { vault?.Dispose(); } // Zero key and release exclusive lock.
-        catch (Exception) { }
+        catch (Exception) { cleanupFailed = true; }
+        try { vault?.Dispose(); } // Zero key and release exclusive lock before auditing.
+        catch (Exception) { cleanupFailed = true; }
+        if (cleanupFailed) _repository.Audit.Record(SecurityEvent.CleanupFailure);
+        if (vault is not null)
+            _repository.Audit.Record(reason switch
+            {
+                VaultLockReason.Inactivity => SecurityEvent.AutoLock,
+                VaultLockReason.IntegrityFailure => SecurityEvent.IntegrityFailure,
+                VaultLockReason.StorageFailure => SecurityEvent.StorageFailure,
+                _ => SecurityEvent.VaultLocked
+            });
     }
 
     private void OnTimer()

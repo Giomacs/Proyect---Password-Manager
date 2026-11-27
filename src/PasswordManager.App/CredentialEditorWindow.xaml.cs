@@ -1,3 +1,4 @@
+using PasswordManager.Core.Auditing;
 using System.Windows;
 using System.Windows.Input;
 using PasswordManager.App.Controls;
@@ -16,15 +17,17 @@ public partial class CredentialEditorWindow : Window
 {
     private readonly Action _userActivity;
     private readonly bool _editing;
+    private readonly Action _validationFailure;
 
     public CredentialInput? Result { get; private set; }
     internal SensitiveCharBuffer? ResultPassword { get; private set; }
     internal bool KeepExistingPassword { get; private set; }
 
-    public CredentialEditorWindow(CredentialInput? existing, Action userActivity)
+    public CredentialEditorWindow(CredentialInput? existing, Action userActivity, Action validationFailure)
     {
         InitializeComponent();
         _userActivity = userActivity ?? throw new ArgumentNullException(nameof(userActivity));
+        _validationFailure = validationFailure ?? throw new ArgumentNullException(nameof(validationFailure));
         UndoSuppression.Install(this);
         Loaded += (_, _) => TitleField.Focus();
 
@@ -62,6 +65,7 @@ public partial class CredentialEditorWindow : Window
             ValidationResult validation = CredentialValidator.Validate(input, secret.Span, keep);
             if (!validation.IsValid)
             {
+                _validationFailure();
                 // Only fixed field names and messages, never rejected input.
                 EditorErrorText.Text = string.Join("\n", validation.Issues.Select(issue => issue.Field switch
                 {
@@ -83,9 +87,9 @@ public partial class CredentialEditorWindow : Window
             secret = null;
             DialogResult = true;
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException
-            or System.Security.Cryptography.CryptographicException or System.Runtime.InteropServices.ExternalException)
+        catch (Exception ex) when (SecurityErrorPolicy.IsExpected(ex))
         {
+            _validationFailure();
             ForgetResult();
             EditorErrorText.Text = "Unable to accept credential input. Re-enter the password.";
             EditorErrorText.Visibility = Visibility.Visible;

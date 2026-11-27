@@ -25,6 +25,19 @@ public partial class App : Application
             Shutdown(1);
             return;
         }
+        DispatcherUnhandledException += OnUnexpectedUiError;
         base.OnStartup(e);
+    }
+    private void OnUnexpectedUiError(object sender, System.Windows.Threading.DispatcherUnhandledExceptionEventArgs e)
+    {
+        e.Handled = true;
+        DispatcherUnhandledException -= OnUnexpectedUiError;
+        try
+        {
+            if (MainWindow is PasswordManager.App.MainWindow window) window.EmergencyLock();
+            MessageBox.Show("An unexpected error occurred. The application will close to protect the vault.",
+                "Secure Password Manager", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally { Shutdown(1); }
     }
 }

@@ -1,3 +1,4 @@
+using PasswordManager.Core.Auditing;
 using System.ComponentModel;
 using System.IO;
 using System.Security.Cryptography;
@@ -42,12 +43,15 @@ public partial class MainWindow : Window
     private IReadOnlyList<VaultEntrySummary> _entries = Array.Empty<VaultEntrySummary>();
     private CredentialEditorWindow? _activeEditor;
     private bool _missingVaultWarning;
+    private bool _invalidSearch;
+    private readonly string _normalTitle;
 
     public MainWindow()
     {
         InitializeComponent();
         _session = VaultSessionManager.ForProfile(App.ProfileName);
         if (App.ProfileName != "default") Title += " - " + App.ProfileName;
+        _normalTitle = Title;
         _clipboard = new PasswordClipboardGuard();
         UndoSuppression.Install(this);
 
@@ -92,9 +96,8 @@ public partial class MainWindow : Window
         _uiTimer.Tick -= UiTimer_Tick;
         if (_activeEditor is not null)
             _activeEditor.CancelAndClose();
-        _clipboard.Dispose();
-        _session.Dispose();
-        base.OnClosed(e);
+        try { _clipboard.Dispose(); }
+        finally { _session.Dispose(); base.OnClosed(e); }
     }
 
     private void UiTimer_Tick(object? sender, EventArgs e)
@@ -158,6 +161,7 @@ public partial class MainWindow : Window
 
     private void UpdateViewFromSession()
     {
+        Title = _session.AuditHealthy ? _normalTitle : _normalTitle + " [Security log unavailable]";
         if (_session.IsUnlocked)
         {
             if (VaultView.Visibility != Visibility.Visible)
@@ -235,12 +239,14 @@ public partial class MainWindow : Window
             using SensitiveCharBuffer confirmation = PasswordInput.Take(ConfirmMasterBox);
             if (!master.Span.SequenceEqual(confirmation.Span))
             {
+                _session.ReportValidationFailure();
                 ShowCreateError("The master passwords do not match.");
                 return;
             }
             confirmation.Dispose();
             if (!CredentialValidator.ValidateNewMasterPassword(master.Span).IsValid)
             {
+                _session.ReportValidationFailure();
                 ShowCreateError("Choose 12 to 1024 valid characters; a master password cannot be all whitespace.");
                 return;
             }
@@ -250,6 +256,7 @@ public partial class MainWindow : Window
                 using SensitiveCharBuffer confirmAlternative = PasswordInput.Take(ConfirmDuressBox);
                 if (!ValidAlternative(master.Span, alternative.Span, confirmAlternative.Span))
                 {
+                    _session.ReportValidationFailure();
                     ShowCreateError("Choose a different valid alternative password and confirm it.");
                     return;
                 }
@@ -292,7 +299,7 @@ public partial class MainWindow : Window
             using SensitiveCharBuffer alternative = PasswordInput.Take(ExistingDuressBox);
             using SensitiveCharBuffer confirmation = PasswordInput.Take(ExistingConfirmDuressBox);
             if (!ValidAlternative(master.Span, alternative.Span, confirmation.Span))
-                throw new ArgumentException("Invalid alternative password.");
+            { _session.ReportValidationFailure(); throw new ArgumentException("Invalid alternative password."); }
             confirmation.Dispose();
             _session.ConfigureAlternative(master.Span, alternative.Span);
             master.Dispose(); alternative.Dispose();
@@ -493,11 +500,14 @@ public partial class MainWindow : Window
         string query = SearchBox.Text;
         if (!CredentialValidator.ValidateSearch(query).IsValid)
         {
+            if (!_invalidSearch) _session.ReportValidationFailure();
+            _invalidSearch = true;
             EntryList.ItemsSource = Array.Empty<VaultEntrySummary>();
             UpdateSelectionButtons();
             SetVaultStatus("Invalid search text. Remove unsupported characters.", isError: true);
             return;
         }
+        _invalidSearch = false;
         IReadOnlyList<VaultEntrySummary> visible = string.IsNullOrWhiteSpace(query)
             ? _entries
             : _entries.Where(item =>
@@ -554,7 +564,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        var editor = new CredentialEditorWindow(original, RegisterActivityIfUnlocked)
+        var editor = new CredentialEditorWindow(original, RegisterActivityIfUnlocked, _session.ReportValidationFailure)
         {
             Owner = this
         };
@@ -592,7 +602,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex) when (IsExpectedUiError(ex))
         {
-            SetVaultStatus("Unable to save the credential. No change was committed.", isError: true);
+            SetVaultStatus("Unable to confirm the credential save. Check the vault after unlocking again.", isError: true);
             UpdateViewFromSession();
         }
         finally
@@ -651,8 +661,15 @@ public partial class MainWindow : Window
         VaultStatusText.Foreground = (Brush)FindResource(isError ? "ErrorBrush" : "MutedBrush");
     }
 
-    private static bool IsExpectedUiError(Exception error)
-        => error is CryptographicException or InvalidDataException or IOException
-            or UnauthorizedAccessException or ArgumentException or InvalidOperationException or KeyNotFoundException
-            or System.Runtime.InteropServices.ExternalException or System.Security.SecurityException;
+    // Fatal UI errors must not return to a potentially inconsistent unlocked view.
+    internal void EmergencyLock()
+    {
+        try { _session.Lock(); } catch (Exception) { }
+        try { _clipboard.ClearIfStillOwned(); } catch (Exception) { }
+        try { _activeEditor?.CancelAndClose(); } catch (Exception) { }
+        try { EntryList.ItemsSource = null; _entries = Array.Empty<VaultEntrySummary>(); VaultView.Visibility = Visibility.Collapsed; } catch (Exception) { }
+        try { _session.ReportUnexpectedFailure(); } catch (Exception) { }
+    }
+
+    private static bool IsExpectedUiError(Exception error) => SecurityErrorPolicy.IsExpected(error);
 }
