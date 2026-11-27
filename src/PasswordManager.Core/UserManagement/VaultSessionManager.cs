@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using PasswordManager.Core.Models;
+using PasswordManager.Core.Security;
 using PasswordManager.Core.Storage;
 
 namespace PasswordManager.Core.UserManagement;
@@ -139,6 +140,9 @@ public sealed class VaultSessionManager : IDisposable
     /// Does not overwrite a vault that already exists.
     /// </summary>
     public void CreateVault(string masterPassword)
+        => CreateVault(masterPassword.AsSpan());
+
+    public void CreateVault(ReadOnlySpan<char> masterPassword)
     {
         lock (_gate)
         {
@@ -154,6 +158,9 @@ public sealed class VaultSessionManager : IDisposable
     /// Incorrect master passwords throw CryptographicException and remain locked.
     /// </summary>
     public void Unlock(string masterPassword)
+        => Unlock(masterPassword.AsSpan());
+
+    public void Unlock(ReadOnlySpan<char> masterPassword)
     {
         lock (_gate)
         {
@@ -241,11 +248,10 @@ public sealed class VaultSessionManager : IDisposable
     }
 
     /// <summary>
-    /// Returns one plaintext credential to the caller. A later lock cannot
-    /// erase immutable strings already returned; keep this object short-lived.
-    /// Never log or display its Password property.
+    /// Legacy regression-test path for synthetic credentials only.
+    /// Production callers use GetCredentialMetadata and UsePassword.
     /// </summary>
-    public CredentialInput GetCredential(Guid id)
+    internal CredentialInput GetCredential(Guid id)
     {
         lock (_gate)
         {
@@ -269,29 +275,87 @@ public sealed class VaultSessionManager : IDisposable
         }
     }
 
-    /// <summary>
-    /// Adds and persists a credential before returning its ID. A save failure
-    /// locks the session and leaves the previous on-disk vault intact.
-    /// </summary>
-    public Guid AddCredential(CredentialInput input)
+    public CredentialInput GetCredentialMetadata(Guid id)
     {
         lock (_gate)
         {
             UnlockedVault vault = RequireUnlocked();
-            Guid id = vault.AddCredential(input);
+            try
+            {
+                CredentialInput result = vault.GetCredentialMetadata(id);
+                MarkActivity();
+                return result;
+            }
+            catch (Exception ex) when (ex is CryptographicException or InvalidDataException or IOException or UnauthorizedAccessException)
+            {
+                LockCore(VaultLockReason.IntegrityFailure);
+                throw;
+            }
+        }
+    }
+
+    public void UsePassword(Guid id, SecretConsumer consumer)
+    {
+        lock (_gate)
+        {
+            UnlockedVault vault = RequireUnlocked();
+            try
+            {
+                vault.UsePassword(id, consumer);
+                MarkActivity();
+            }
+            catch (Exception ex) when (ex is CryptographicException or InvalidDataException or IOException or UnauthorizedAccessException)
+            {
+                LockCore(VaultLockReason.IntegrityFailure);
+                throw;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Adds and persists a credential before returning its ID. A save failure
+    /// locks the session and leaves the previous on-disk vault intact.
+    /// </summary>
+    internal Guid AddCredential(CredentialInput input)
+        => AddCredential(input, input.Password.AsSpan());
+
+    public Guid AddCredential(CredentialInput input, ReadOnlySpan<char> password)
+    {
+        lock (_gate)
+        {
+            UnlockedVault vault = RequireUnlocked();
+            Guid id;
+            try { id = vault.AddCredential(input, password); }
+            catch (CryptographicException)
+            {
+                LockCore(VaultLockReason.IntegrityFailure);
+                throw;
+            }
             SaveOrLock(vault);
             MarkActivity();
             return id;
         }
     }
 
-    public bool UpdateCredential(Guid id, CredentialInput input)
+    internal bool UpdateCredential(Guid id, CredentialInput input)
+        => UpdateCredential(id, input, input.Password.AsSpan());
+
+    public bool UpdateCredential(Guid id, CredentialInput input, ReadOnlySpan<char> password,
+        bool keepExistingPassword = false)
     {
         lock (_gate)
         {
             UnlockedVault vault = RequireUnlocked();
-            if (!vault.UpdateCredential(id, input))
-                return false;
+            try
+            {
+                if (!vault.UpdateCredential(id, input, password, keepExistingPassword))
+                    return false;
+            }
+            catch (Exception ex) when (ex is CryptographicException or InvalidDataException)
+            {
+                LockCore(VaultLockReason.IntegrityFailure);
+                throw;
+            }
             SaveOrLock(vault);
             MarkActivity();
             return true;

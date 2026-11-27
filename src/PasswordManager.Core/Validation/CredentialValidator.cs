@@ -6,6 +6,10 @@ namespace PasswordManager.Core.Validation;
 public static class CredentialValidator
 {
     public static ValidationResult Validate(CredentialInput? input)
+        => Validate(input, (input?.Password).AsSpan());
+
+    public static ValidationResult Validate(CredentialInput? input, ReadOnlySpan<char> password,
+        bool allowEmptyPassword = false)
     {
         var result = new ValidationResult();
         if (input is null)
@@ -18,12 +22,16 @@ public static class CredentialValidator
         ValidateText(result, "username", input.Username, 0, ValidationLimits.UsernameMaxChars);
         ValidateText(result, "url", input.Url, 0, ValidationLimits.UrlMaxChars);
         ValidateText(result, "notes", input.Notes, 0, ValidationLimits.NotesMaxChars, multiline: true);
-        ValidateSecret(result, "password", input.Password, 1,
+        ValidateSecret(result, "password", password, allowEmptyPassword ? 0 : 1,
             ValidationLimits.CredentialPasswordMaxChars);
+        if (password.Contains('\0')) result.Add("password", "invalid_characters");
         return result;
     }
 
     public static ValidationResult ValidateMasterPassword(string? password)
+        => ValidateMasterPassword(password.AsSpan());
+
+    public static ValidationResult ValidateMasterPassword(ReadOnlySpan<char> password)
     {
         var result = new ValidationResult();
         ValidateSecret(result, "masterPassword", password,
@@ -50,18 +58,13 @@ public static class CredentialValidator
             result.Add(field, "invalid_characters");
     }
 
-    private static void ValidateSecret(
-        ValidationResult result, string field, string? value, int minLength, int maxLength)
+    private static void ValidateSecret(ValidationResult result, string field,
+        ReadOnlySpan<char> value, int minLength, int maxLength)
     {
-        if (value is null || value.Length < minLength)
-            result.Add(field, "too_short");
-        if (value is not null)
-        {
-            if (value.Length > maxLength) result.Add(field, "too_long");
-            if (!HasValidUtf16(value)) result.Add(field, "invalid_characters");
-        }
-        // Deliberately no Trim(), case-folding, normalization, or rejection
-        // of whitespace: changing a password's characters changes the secret.
+        if (value.Length < minLength) result.Add(field, "too_short");
+        if (value.Length > maxLength) result.Add(field, "too_long");
+        if (!HasValidUtf16(value)) result.Add(field, "invalid_characters");
+        // Never trim, case-fold or normalize a secret.
     }
 
     private static bool HasForbiddenControls(string value, bool multiline)
@@ -75,7 +78,7 @@ public static class CredentialValidator
         return false;
     }
 
-    private static bool HasValidUtf16(string value)
+    private static bool HasValidUtf16(ReadOnlySpan<char> value)
     {
         for (int i = 0; i < value.Length; i++)
         {

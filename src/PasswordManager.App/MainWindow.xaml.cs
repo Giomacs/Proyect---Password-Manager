@@ -1,8 +1,11 @@
-﻿using System.IO;
+﻿using System.ComponentModel;
+using System.IO;
 using System.Security.Cryptography;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
+using PasswordManager.Core.Security;
 using System.Windows.Media;
 using System.Windows.Threading;
 using PasswordManager.App.Controls;
@@ -73,6 +76,12 @@ public partial class MainWindow : Window
     {
         RegisterActivityIfUnlocked();
         base.OnPreviewMouseDown(e);
+    }
+
+    protected override void OnClosing(CancelEventArgs e)
+    {
+        base.OnClosing(e);
+        if (!e.Cancel) _clipboard.ClearIfStillOwned();
     }
 
     protected override void OnClosed(EventArgs e)
@@ -206,25 +215,23 @@ public partial class MainWindow : Window
 
     private void CreateVault_Click(object sender, RoutedEventArgs e)
     {
-        string master = CreateMasterBox.Password;
-        string confirmation = ConfirmMasterBox.Password;
-        CreateMasterBox.Clear();
-        ConfirmMasterBox.Clear();
-
-        if (!StringComparer.Ordinal.Equals(master, confirmation))
-        {
-            ShowCreateError("The master passwords do not match.");
-            return;
-        }
-        if (!CredentialValidator.ValidateMasterPassword(master).IsValid)
-        {
-            ShowCreateError("Choose a master password between 12 and 1024 valid characters.");
-            return;
-        }
-
         try
         {
-            _session.CreateVault(master);
+            using SensitiveCharBuffer master = PasswordInput.Take(CreateMasterBox);
+            using SensitiveCharBuffer confirmation = PasswordInput.Take(ConfirmMasterBox);
+            if (!master.Span.SequenceEqual(confirmation.Span))
+            {
+                ShowCreateError("The master passwords do not match.");
+                return;
+            }
+            confirmation.Dispose();
+            if (!CredentialValidator.ValidateMasterPassword(master.Span).IsValid)
+            {
+                ShowCreateError("Choose a master password between 12 and 1024 valid characters.");
+                return;
+            }
+            _session.CreateVault(master.Span);
+            master.Dispose();
             UpdateViewFromSession();
         }
         catch (Exception ex) when (IsExpectedUiError(ex))
@@ -235,11 +242,11 @@ public partial class MainWindow : Window
 
     private void UnlockVault_Click(object sender, RoutedEventArgs e)
     {
-        string password = UnlockMasterBox.Password;
-        UnlockMasterBox.Clear();
         try
         {
-            _session.Unlock(password);
+            using SensitiveCharBuffer password = PasswordInput.Take(UnlockMasterBox);
+            _session.Unlock(password.Span);
+            password.Dispose();
             UpdateViewFromSession();
         }
         catch (Exception ex) when (IsExpectedUiError(ex))
@@ -435,7 +442,7 @@ public partial class MainWindow : Window
         CredentialInput? original;
         try
         {
-            original = editId.HasValue ? _session.GetCredential(editId.Value) : null;
+            original = editId.HasValue ? _session.GetCredentialMetadata(editId.Value) : null;
         }
         catch (Exception ex) when (IsExpectedUiError(ex))
         {
@@ -453,7 +460,7 @@ public partial class MainWindow : Window
         try
         {
             bool? accepted = editor.ShowDialog();
-            if (accepted != true || editor.Result is not { } input)
+            if (accepted != true || editor.Result is not { } input || editor.ResultPassword is not { } password)
                 return;
 
             // The background timeout can fire while a dialog is open. The
@@ -466,7 +473,7 @@ public partial class MainWindow : Window
 
             if (editId.HasValue)
             {
-                if (!_session.UpdateCredential(editId.Value, input))
+                if (!_session.UpdateCredential(editId.Value, input, password.Span, editor.KeepExistingPassword))
                 {
                     SetVaultStatus("That entry no longer exists.", isError: true);
                     return;
@@ -474,8 +481,9 @@ public partial class MainWindow : Window
             }
             else
             {
-                _session.AddCredential(input);
+                _session.AddCredential(input, password.Span);
             }
+            editor.ForgetResult();
             RefreshEntries();
             SetVaultStatus("Credential saved to the encrypted vault.");
         }
@@ -523,8 +531,8 @@ public partial class MainWindow : Window
         if (SelectedEntry is not { } entry) return;
         try
         {
-            CredentialInput credential = _session.GetCredential(entry.Id);
-            _clipboard.CopyPassword(credential.Password ?? string.Empty);
+            _session.UsePassword(entry.Id, password =>
+                _clipboard.CopyPassword(password, new WindowInteropHelper(this).Handle));
             SetVaultStatus("Password copied. The application will try to clear it in 10 seconds.");
         }
         catch (Exception ex) when (IsExpectedUiError(ex))
@@ -542,6 +550,6 @@ public partial class MainWindow : Window
 
     private static bool IsExpectedUiError(Exception error)
         => error is CryptographicException or InvalidDataException or IOException
-            or UnauthorizedAccessException or ArgumentException or InvalidOperationException
+            or UnauthorizedAccessException or ArgumentException or InvalidOperationException or KeyNotFoundException
             or System.Runtime.InteropServices.ExternalException;
 }

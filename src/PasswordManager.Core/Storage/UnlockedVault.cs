@@ -15,7 +15,7 @@ public sealed class UnlockedVault : IDisposable
     private readonly object _gate = new();
     private readonly VaultFileStore _store;
     private readonly FileStream _heldLock;
-    private readonly byte[] _vaultKey;
+    private readonly ProtectedVaultKey _vaultKey;
     private VaultFileDocument _document;
     private readonly VaultIndexDocument _index;
     private bool _disposed;
@@ -26,7 +26,7 @@ public sealed class UnlockedVault : IDisposable
     {
         _store = store;
         _heldLock = heldLock;
-        _vaultKey = vaultKey;
+        _vaultKey = new ProtectedVaultKey(vaultKey);
         _document = document;
         _index = index;
     }
@@ -54,7 +54,7 @@ public sealed class UnlockedVault : IDisposable
                     .Find(item => RecordIdIs(item, id))
                     ?? throw new InvalidDataException("Vault record is missing.");
 
-                byte[] plaintext = VaultAesGcm.DecryptRecord(_vaultKey, record);
+                byte[] plaintext = DecryptRecord(record);
                 try
                 {
                     (string? url, string? notes) = ReadDisplayFields(plaintext, entry);
@@ -152,17 +152,20 @@ public sealed class UnlockedVault : IDisposable
             _ => throw new InvalidDataException("Invalid credential record.")
         };
 
-    public Guid AddCredential(CredentialInput input)
+    internal Guid AddCredential(CredentialInput input)
+        => AddCredential(input, input.Password.AsSpan());
+
+    public Guid AddCredential(CredentialInput input, ReadOnlySpan<char> password)
     {
         lock (_gate)
         {
             EnsureOpen();
-            ValidateInput(input);
+            ValidateInput(input, password);
             if (_document.Records!.Count >= ValidationLimits.VaultMaxRecords)
                 throw new InvalidOperationException("Vault record limit reached.");
 
             Guid id = Guid.NewGuid();
-            VaultEncryptedRecord encrypted = EncryptCredential(id, input);
+            VaultEncryptedRecord encrypted = EncryptCredential(id, input, password);
             _document.Records.Add(encrypted);
             _index.Entries!.Add(ToIndexEntry(encrypted, input));
             _dirty = true;
@@ -170,19 +173,34 @@ public sealed class UnlockedVault : IDisposable
         }
     }
 
-    public bool UpdateCredential(Guid id, CredentialInput input)
+    internal bool UpdateCredential(Guid id, CredentialInput input)
+        => UpdateCredential(id, input, input.Password.AsSpan(), keepExistingPassword: false);
+
+    public bool UpdateCredential(Guid id, CredentialInput input, ReadOnlySpan<char> password,
+        bool keepExistingPassword = false)
     {
         lock (_gate)
         {
             EnsureOpen();
-            ValidateInput(input);
+            if (keepExistingPassword && !password.IsEmpty)
+                throw new ArgumentException("Conflicting password update.");
+            ValidateInput(input, password, keepExistingPassword);
             int position = _document.Records!.FindIndex(record => RecordIdIs(record, id));
             if (position < 0) return false;
 
-            VaultEncryptedRecord encrypted = EncryptCredential(id, input);
             int idx = _index.Entries!.FindIndex(entry => IndexIdIs(entry, id));
             if (idx < 0) throw new InvalidDataException("Vault index is inconsistent.");
 
+            VaultEncryptedRecord encrypted;
+            if (keepExistingPassword)
+            {
+                using SensitiveCharBuffer previous = ReadSecret(_document.Records[position], _index.Entries[idx]);
+                encrypted = EncryptCredential(id, input, previous.Span);
+            }
+            else
+            {
+                encrypted = EncryptCredential(id, input, password);
+            }
             _document.Records[position] = encrypted;
             _index.Entries[idx] = ToIndexEntry(encrypted, input);
             _dirty = true;
@@ -208,10 +226,10 @@ public sealed class UnlockedVault : IDisposable
     }
 
     /// <summary>
-    /// Returns a plaintext credential in a managed object. The caller must
-    /// minimize its lifetime and never log or print its Password property.
+    /// Legacy regression-test path for synthetic credentials only.
+    /// Production callers use GetCredentialMetadata and UsePassword.
     /// </summary>
-    public CredentialInput GetCredential(Guid id)
+    internal CredentialInput GetCredential(Guid id)
     {
         lock (_gate)
         {
@@ -221,7 +239,7 @@ public sealed class UnlockedVault : IDisposable
             if (record is null || expected is null)
                 throw new KeyNotFoundException("Credential entry not found.");
 
-            byte[] plaintext = VaultAesGcm.DecryptRecord(_vaultKey, record);
+            byte[] plaintext = DecryptRecord(record);
             try
             {
                 CredentialInput input = StrictVaultJson.Deserialize<CredentialInput>(plaintext);
@@ -238,6 +256,94 @@ public sealed class UnlockedVault : IDisposable
         }
     }
 
+    /// <summary>Reads display/edit metadata without returning a password string.</summary>
+    public CredentialInput GetCredentialMetadata(Guid id)
+    {
+        lock (_gate)
+        {
+            EnsureOpen();
+            VaultEncryptedRecord record = _document.Records!.Find(r => RecordIdIs(r, id))
+                ?? throw new KeyNotFoundException("Credential entry not found.");
+            VaultIndexEntry expected = _index.Entries!.Find(e => IndexIdIs(e, id))
+                ?? throw new InvalidDataException("Vault record is missing.");
+            byte[] plaintext = DecryptRecord(record);
+            try
+            {
+                (string? url, string? notes) = ReadDisplayFields(plaintext, expected);
+                return new CredentialInput { Title = expected.Title, Username = expected.Username,
+                    Url = url, Notes = notes };
+            }
+            finally { CryptographicOperations.ZeroMemory(plaintext); }
+        }
+    }
+
+    /// <summary>Uses the currently saved record, not a cached ciphertext copy.</summary>
+    public void UsePassword(Guid id, SecretConsumer consumer)
+    {
+        ArgumentNullException.ThrowIfNull(consumer);
+        lock (_gate)
+        {
+            EnsureOpen();
+            if (_dirty) throw new InvalidOperationException("Save pending changes before copying.");
+            VaultFileDocument fresh = _store.Read();
+            // Detect a changed or rolled-back envelope during this session.
+            if (!SameBlob(fresh.Index, _document.Index) ||
+                !SameBlob(fresh.WrappedVaultKey, _document.WrappedVaultKey) ||
+                !SameKdf(fresh.Kdf!, _document.Kdf!))
+                throw new InvalidDataException("Vault changed outside the session.");
+            VerifyIndex(_index, fresh.Records!);
+            VaultEncryptedRecord record = fresh.Records!.Find(r => RecordIdIs(r, id))
+                ?? throw new KeyNotFoundException("Credential entry not found.");
+            VaultIndexEntry expected = _index.Entries!.Find(e => IndexIdIs(e, id))
+                ?? throw new InvalidDataException("Vault record is missing.");
+            using SensitiveCharBuffer password = ReadSecret(record, expected);
+            consumer(password.Span);
+        }
+    }
+
+    private static bool SameBlob(VaultEncryptedBlob? a, VaultEncryptedBlob? b)
+        => a is not null && b is not null && a.Nonce == b.Nonce &&
+            a.Ciphertext == b.Ciphertext && a.Tag == b.Tag;
+
+    private static bool SameKdf(VaultKdfParameters a, VaultKdfParameters b)
+        => a.Salt == b.Salt && a.MemoryKiB == b.MemoryKiB &&
+            a.Iterations == b.Iterations && a.Parallelism == b.Parallelism;
+
+    private SensitiveCharBuffer ReadSecret(VaultEncryptedRecord record, VaultIndexEntry expected)
+    {
+        byte[] plaintext = DecryptRecord(record);
+        SensitiveCharBuffer? secret = null;
+        try
+        {
+            (string? url, string? notes) = ReadDisplayFields(plaintext, expected);
+            var reader = new Utf8JsonReader(plaintext, new JsonReaderOptions { MaxDepth = 16 });
+            while (reader.Read())
+            {
+                if (reader.TokenType != JsonTokenType.PropertyName || !reader.ValueTextEquals("Password"u8))
+                    continue;
+                if (!reader.Read() || reader.TokenType != JsonTokenType.String)
+                    throw new InvalidDataException("Invalid credential record.");
+                // Raw token bytes bound the unescaped UTF-16 character count.
+                secret = new SensitiveCharBuffer(reader.ValueSpan.Length);
+                secret.SetLength(reader.CopyString(secret.Span));
+                if (!CredentialValidator.Validate(new CredentialInput { Title = expected.Title,
+                    Username = expected.Username, Url = url, Notes = notes }, secret.Span).IsValid)
+                    throw new InvalidDataException("Invalid credential record.");
+                SensitiveCharBuffer result = secret;
+                secret = null;
+                return result;
+            }
+            throw new InvalidDataException("Invalid credential record.");
+        }
+        catch (Exception ex) when (ex is JsonException or ArgumentException or InvalidOperationException)
+        { throw new InvalidDataException("Invalid credential record."); }
+        finally
+        {
+            secret?.Dispose();
+            CryptographicOperations.ZeroMemory(plaintext);
+        }
+    }
+
     /// <summary>
     /// Commits the fully encrypted document. If replacement fails, the old
     /// complete vault remains on disk and _dirty stays true for retry.
@@ -250,7 +356,9 @@ public sealed class UnlockedVault : IDisposable
             if (!_dirty) return;
 
             VerifyIndex(_index, _document.Records!);
-            VaultEncryptedBlob encryptedIndex = EncryptIndex(_vaultKey, _index);
+            VaultEncryptedBlob encryptedIndex;
+            using (var key = _vaultKey.Borrow())
+                encryptedIndex = EncryptIndex(key.Span, _index);
             var replacement = new VaultFileDocument
             {
                 Magic = "SPM1",
@@ -273,7 +381,7 @@ public sealed class UnlockedVault : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
-            CryptographicOperations.ZeroMemory(_vaultKey);
+            _vaultKey.Dispose();
             _index.Entries?.Clear();
             _document.Records?.Clear();
             _heldLock.Dispose();
@@ -281,14 +389,14 @@ public sealed class UnlockedVault : IDisposable
         GC.SuppressFinalize(this);
     }
 
-    internal static VaultEncryptedBlob EncryptIndex(byte[] key, VaultIndexDocument index)
+    internal static VaultEncryptedBlob EncryptIndex(ReadOnlySpan<byte> key, VaultIndexDocument index)
     {
         byte[] plaintext = StrictVaultJson.Serialize(index);
         try { return VaultAesGcm.EncryptIndex(key, plaintext); }
         finally { CryptographicOperations.ZeroMemory(plaintext); }
     }
 
-    internal static VaultIndexDocument DecryptIndex(byte[] key, VaultEncryptedBlob? encrypted)
+    internal static VaultIndexDocument DecryptIndex(ReadOnlySpan<byte> key, VaultEncryptedBlob? encrypted)
     {
         byte[] plaintext = VaultAesGcm.DecryptIndex(key, encrypted);
         try { return StrictVaultJson.Deserialize<VaultIndexDocument>(plaintext); }
@@ -340,11 +448,16 @@ public sealed class UnlockedVault : IDisposable
         }
     }
 
-    private VaultEncryptedRecord EncryptCredential(Guid id, CredentialInput input)
+    private byte[] DecryptRecord(VaultEncryptedRecord record)
     {
-        byte[] serialized = StrictVaultJson.Serialize(input);
-        try { return VaultAesGcm.EncryptRecord(_vaultKey, id, serialized); }
-        finally { CryptographicOperations.ZeroMemory(serialized); }
+        using var key = _vaultKey.Borrow();
+        return VaultAesGcm.DecryptRecord(key.Span, record);
+    }
+
+    private VaultEncryptedRecord EncryptCredential(Guid id, CredentialInput input, ReadOnlySpan<char> password)
+    {
+        using var key = _vaultKey.Borrow();
+        return SensitiveRecordJson.Encrypt(key.Span, id, input, password);
     }
 
     private static VaultIndexEntry ToIndexEntry(VaultEncryptedRecord record, CredentialInput input)
@@ -356,9 +469,9 @@ public sealed class UnlockedVault : IDisposable
             CiphertextSha256 = RecordIntegrity.Fingerprint(record)
         };
 
-    private static void ValidateInput(CredentialInput? input)
+    private static void ValidateInput(CredentialInput? input, ReadOnlySpan<char> password, bool allowEmpty = false)
     {
-        if (!CredentialValidator.Validate(input).IsValid)
+        if (!CredentialValidator.Validate(input, password, allowEmpty).IsValid)
             throw new ArgumentException("Invalid credential fields.", nameof(input));
     }
 

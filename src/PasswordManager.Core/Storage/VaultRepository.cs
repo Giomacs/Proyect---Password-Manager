@@ -23,11 +23,18 @@ public sealed class VaultRepository
     public bool VaultExists => _store.Exists;
 
     public UnlockedVault CreateNew(string masterPassword)
+        => CreateNew(masterPassword.AsSpan());
+
+    public UnlockedVault CreateNew(ReadOnlySpan<char> masterPassword)
         => CreateNewWithParameters(masterPassword, Argon2idKeyDerivation.CreateParameters());
 
     // Internal test-only path permits the least expensive policy-approved KDF settings.
     internal UnlockedVault CreateNewWithParameters(
         string masterPassword, VaultKdfParameters parameters)
+        => CreateNewWithParameters(masterPassword.AsSpan(), parameters);
+
+    internal UnlockedVault CreateNewWithParameters(
+        ReadOnlySpan<char> masterPassword, VaultKdfParameters parameters)
     {
         if (!CredentialValidator.ValidateMasterPassword(masterPassword).IsValid)
             throw new ArgumentException("Invalid master password.", nameof(masterPassword));
@@ -53,11 +60,19 @@ public sealed class VaultRepository
                 Records = new List<VaultEncryptedRecord>()
             };
 
-            _store.Write(document, createOnly: true);
             var opened = new UnlockedVault(_store, heldLock, vaultKey, document, index);
             heldLock = null;
             vaultKey = Array.Empty<byte>();
-            return opened;
+            try
+            {
+                _store.Write(document, createOnly: true);
+                return opened;
+            }
+            catch
+            {
+                opened.Dispose();
+                throw;
+            }
         }
         finally
         {
@@ -67,6 +82,9 @@ public sealed class VaultRepository
     }
 
     public UnlockedVault Open(string masterPassword)
+        => Open(masterPassword.AsSpan());
+
+    public UnlockedVault Open(ReadOnlySpan<char> masterPassword)
     {
         if (!CredentialValidator.ValidateMasterPassword(masterPassword).IsValid)
             throw new ArgumentException("Invalid master password.", nameof(masterPassword));

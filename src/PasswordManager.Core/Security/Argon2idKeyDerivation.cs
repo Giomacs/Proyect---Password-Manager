@@ -39,6 +39,9 @@ public static class Argon2idKeyDerivation
     /// No trimming or Unicode normalization is performed on the password.
     /// </summary>
     public static byte[] DeriveKek(string? masterPassword, VaultKdfParameters? parameters)
+        => DeriveKek(masterPassword.AsSpan(), parameters);
+
+    public static byte[] DeriveKek(ReadOnlySpan<char> masterPassword, VaultKdfParameters? parameters)
     {
         if (!CredentialValidator.ValidateMasterPassword(masterPassword).IsValid)
             throw new ArgumentException("Invalid master password.", nameof(masterPassword));
@@ -51,7 +54,8 @@ public static class Argon2idKeyDerivation
 
         try
         {
-            passwordBytes = StrictUtf8.GetBytes(masterPassword!);
+            passwordBytes = GC.AllocateArray<byte>(StrictUtf8.GetByteCount(masterPassword), pinned: true);
+            StrictUtf8.GetBytes(masterPassword, passwordBytes);
             using var argon2 = new Argon2id(passwordBytes)
             {
                 Salt = salt,

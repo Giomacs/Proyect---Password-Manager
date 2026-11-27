@@ -1,103 +1,244 @@
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
-using System.Text;
-using System.Windows;
+using PasswordManager.Core.Validation;
 using System.Windows.Threading;
 
 namespace PasswordManager.App.Services;
 
-/// <summary>
-/// Copies one password on explicit request, then attempts to clear it after
-/// 20 seconds (or on lock). Never caches the plaintext string for a timer.
-/// An ephemeral HMAC verifies that clipboard content still matches what this
-/// application copied. Windows clipboard history and other clipboard readers
-/// cannot be controlled by a desktop application.
-/// </summary>
+/// <summary>Copies UTF-16 directly to Windows, with no managed password string.
+/// Clears matching clipboard text using a per-copy keyed fingerprint.
+/// The clipboard is read only into a bounded temporary buffer, never a string.</summary>
 internal sealed class PasswordClipboardGuard : IDisposable
 {
+    private const uint UnicodeText = 13;
+    private const uint MoveableZeroed = 0x0042; // GMEM_MOVEABLE | GMEM_ZEROINIT
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(10) };
-    private byte[]? _key;
-    private byte[]? _expectedHmac;
+    private static readonly TimeSpan CopyLifetime = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan RetryInterval = TimeSpan.FromMilliseconds(250);
+    private byte[]? _fingerprintKey;
+    private byte[]? _fingerprint;
+    private int _passwordBytes;
     private bool _disposed;
 
-    public PasswordClipboardGuard()
-    {
-        _timer.Tick += OnElapsed;
-    }
+    public PasswordClipboardGuard() => _timer.Tick += OnElapsed;
 
-    public void CopyPassword(string password)
+    public void CopyPassword(ReadOnlySpan<char> password, IntPtr owner)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (string.IsNullOrEmpty(password))
-            throw new ArgumentException("A password is required.", nameof(password));
+        if (password.IsEmpty || password.Length > ValidationLimits.CredentialPasswordMaxChars ||
+            password.Contains('\0') || owner == IntPtr.Zero)
+            throw new ArgumentException("Invalid clipboard input.");
 
-        // Do not record the password anywhere else. SetText is called from
-        // the WPF UI's STA thread.
-        Clipboard.SetText(password);
-        ForgetFingerprint();
+        uint exclusion = RegisterClipboardFormat("ExcludeClipboardContentFromMonitorProcessing");
+        if (exclusion == 0) throw ClipboardError();
 
-        byte[] key = RandomNumberGenerator.GetBytes(32);
-        byte[] plain = Encoding.UTF8.GetBytes(password);
+        // A random key is used for each copy. No unkeyed password hash or
+        // plaintext password is retained. The fingerprint is local to this process.
+        byte[]? key = RandomNumberGenerator.GetBytes(32);
+        byte[]? fingerprint = null;
         try
         {
-            _key = key;
-            _expectedHmac = HMACSHA256.HashData(key, plain);
-            _timer.Start();
+            fingerprint = HMACSHA256.HashData(key, MemoryMarshal.AsBytes(password));
+            int passwordBytes = checked(password.Length * sizeof(char));
+            if (!OpenClipboard(owner)) throw ClipboardError();
+            bool emptied = false;
+            try
+            {
+                if (!EmptyClipboard()) throw ClipboardError();
+                emptied = true;
+                ForgetOwnership();
+
+                // Install cleanup state before publishing any sensitive content.
+                _fingerprintKey = key;
+                _fingerprint = fingerprint;
+                _passwordBytes = passwordBytes;
+                key = null;
+                fingerprint = null;
+
+                PublishBlock(exclusion, ReadOnlySpan<char>.Empty, 4);
+                PublishBlock(UnicodeText, password, checked(passwordBytes + sizeof(char)));
+                _timer.Interval = CopyLifetime;
+                _timer.Start();
+            }
+            catch
+            {
+                if (emptied)
+                {
+                    if (EmptyClipboard()) ForgetOwnership();
+                    else if (_fingerprint is not null) ScheduleRetry();
+                }
+                throw;
+            }
+            finally { CloseClipboard(); }
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(plain);
+            if (key is not null) CryptographicOperations.ZeroMemory(key);
+            if (fingerprint is not null) CryptographicOperations.ZeroMemory(fingerprint);
+        }
+    }
+
+    private static void PublishBlock(uint format, ReadOnlySpan<char> text, int bytes)
+    {
+        IntPtr memory = GlobalAlloc(MoveableZeroed, (nuint)bytes);
+        if (memory == IntPtr.Zero) throw ClipboardError();
+        bool transferred = false;
+        try
+        {
+            IntPtr address = GlobalLock(memory);
+            if (address == IntPtr.Zero) throw ClipboardError();
+            try
+            {
+                for (int i = 0; i < text.Length; i++)
+                    Marshal.WriteInt16(address, i * sizeof(char), unchecked((short)text[i]));
+                // GMEM_ZEROINIT supplies the terminating UTF-16 NUL.
+            }
+            finally { GlobalUnlock(memory); }
+            if (SetClipboardData(format, memory) == IntPtr.Zero) throw ClipboardError();
+            transferred = true; // Windows owns the handle now; never free or mutate it.
+        }
+        finally
+        {
+            if (!transferred)
+            {
+                IntPtr address = GlobalLock(memory);
+                if (address != IntPtr.Zero)
+                {
+                    try { for (int i = 0; i < bytes; i++) Marshal.WriteByte(address, i, 0); }
+                    finally { GlobalUnlock(memory); }
+                }
+                GlobalFree(memory);
+            }
         }
     }
 
     public void ClearIfStillOwned()
     {
         _timer.Stop();
+        if (_fingerprint is null) return;
+        if (!TryClear()) ScheduleRetry();
+    }
+
+    // Match the actual active Unicode text instead of trusting an HWND,
+    // custom marker or sequence number. Compare and clear under one lock.
+    private bool TryClear()
+    {
+        if (_fingerprint is not byte[] expected || _fingerprintKey is not byte[] key)
+            return true;
+        if (!OpenClipboard(IntPtr.Zero)) return false;
         try
         {
-            if (_key is null || _expectedHmac is null || !Clipboard.ContainsText())
-                return;
-            string current = Clipboard.GetText();
-            byte[] raw = Encoding.UTF8.GetBytes(current);
+            if (!IsClipboardFormatAvailable(UnicodeText))
+            {
+                ForgetOwnership();
+                return true;
+            }
+
+            IntPtr memory = GetClipboardData(UnicodeText);
+            if (memory == IntPtr.Zero) return false;
+            nuint size = GlobalSize(memory);
+            if (size == 0) return false;
+            if (size < (nuint)(_passwordBytes + sizeof(char)))
+            {
+                ForgetOwnership();
+                return true;
+            }
+
+            IntPtr address = GlobalLock(memory);
+            if (address == IntPtr.Zero) return false;
+            bool matches = false;
             try
             {
-                byte[] currentHmac = HMACSHA256.HashData(_key, raw);
-                try
+                // GlobalAlloc may round the allocation up. Check the actual
+                // terminator rather than requiring an exact allocation size.
+                if (Marshal.ReadInt16(address, _passwordBytes) == 0)
                 {
-                    if (CryptographicOperations.FixedTimeEquals(currentHmac, _expectedHmac))
-                        Clipboard.Clear();
+                    byte[] temporary = GC.AllocateUninitializedArray<byte>(_passwordBytes, pinned: true);
+                    byte[]? actual = null;
+                    try
+                    {
+                        Marshal.Copy(address, temporary, 0, temporary.Length);
+                        actual = HMACSHA256.HashData(key, temporary);
+                        matches = CryptographicOperations.FixedTimeEquals(actual, expected);
+                    }
+                    finally
+                    {
+                        CryptographicOperations.ZeroMemory(temporary);
+                        if (actual is not null) CryptographicOperations.ZeroMemory(actual);
+                    }
                 }
-                finally { CryptographicOperations.ZeroMemory(currentHmac); }
             }
-            finally { CryptographicOperations.ZeroMemory(raw); }
+            finally { GlobalUnlock(memory); }
+
+            // Never empty unrelated clipboard content. A failed clear is
+            // retried later, and the text is checked again on each attempt.
+            if (matches && !EmptyClipboard()) return false;
+            ForgetOwnership();
+            return true;
         }
-        catch (ExternalException)
-        {
-            // Clipboard is temporarily owned by another process. No retries
-            // that could accidentally overwrite unrelated clipboard contents.
-        }
-        finally
-        {
-            ForgetFingerprint();
-        }
+        finally { CloseClipboard(); }
+    }
+
+    private void ScheduleRetry()
+    {
+        if (_disposed) return;
+        _timer.Interval = RetryInterval;
+        _timer.Start();
     }
 
     private void OnElapsed(object? sender, EventArgs e) => ClearIfStillOwned();
-
-    private void ForgetFingerprint()
+    private void ForgetOwnership()
     {
         _timer.Stop();
-        if (_key is not null) CryptographicOperations.ZeroMemory(_key);
-        if (_expectedHmac is not null) CryptographicOperations.ZeroMemory(_expectedHmac);
-        _key = null;
-        _expectedHmac = null;
+        if (_fingerprintKey is not null) CryptographicOperations.ZeroMemory(_fingerprintKey);
+        if (_fingerprint is not null) CryptographicOperations.ZeroMemory(_fingerprint);
+        _fingerprintKey = null;
+        _fingerprint = null;
+        _passwordBytes = 0;
     }
-
+    private static ExternalException ClipboardError() => new("Clipboard operation failed.");
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
-        ClearIfStillOwned();
+        _timer.Stop();
+        // On shutdown the dispatcher will stop, so make a bounded final attempt.
+        for (int i = 0; i < 10 && _fingerprint is not null; i++)
+        {
+            if (TryClear()) break;
+            if (i < 9) System.Threading.Thread.Sleep(20);
+        }
+        ForgetOwnership();
         _timer.Tick -= OnElapsed;
     }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool OpenClipboard(IntPtr hwnd);
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseClipboard();
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EmptyClipboard();
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr SetClipboardData(uint format, IntPtr memory);
+    [DllImport("user32.dll", EntryPoint = "RegisterClipboardFormatW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern uint RegisterClipboardFormat(string format);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr GetClipboardData(uint format);
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsClipboardFormatAvailable(uint format);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern nuint GlobalSize(IntPtr memory);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GlobalAlloc(uint flags, nuint bytes);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GlobalLock(IntPtr memory);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GlobalUnlock(IntPtr memory);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GlobalFree(IntPtr memory);
 }

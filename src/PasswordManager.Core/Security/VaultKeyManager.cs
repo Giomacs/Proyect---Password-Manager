@@ -11,10 +11,18 @@ namespace PasswordManager.Core.Security;
 public static class VaultKeyManager
 {
     public static byte[] GenerateVaultKey()
-        => RandomNumberGenerator.GetBytes(ValidationLimits.VaultKeyBytes);
+    {
+        byte[] key = GC.AllocateArray<byte>(ValidationLimits.VaultKeyBytes, pinned: true);
+        try { RandomNumberGenerator.Fill(key); return key; }
+        catch { CryptographicOperations.ZeroMemory(key); throw; }
+    }
 
     public static VaultEncryptedBlob WrapVaultKey(
         string masterPassword, VaultKdfParameters parameters, ReadOnlySpan<byte> vaultKey)
+        => WrapVaultKey(masterPassword.AsSpan(), parameters, vaultKey);
+
+    public static VaultEncryptedBlob WrapVaultKey(
+        ReadOnlySpan<char> masterPassword, VaultKdfParameters parameters, ReadOnlySpan<byte> vaultKey)
     {
         if (vaultKey.Length != ValidationLimits.VaultKeyBytes)
             throw new ArgumentException("Invalid vault key length.", nameof(vaultKey));
@@ -37,6 +45,10 @@ public static class VaultKeyManager
     /// </summary>
     public static byte[] UnwrapVaultKey(
         string masterPassword, VaultKdfParameters parameters, VaultEncryptedBlob? wrappedVaultKey)
+        => UnwrapVaultKey(masterPassword.AsSpan(), parameters, wrappedVaultKey);
+
+    public static byte[] UnwrapVaultKey(
+        ReadOnlySpan<char> masterPassword, VaultKdfParameters parameters, VaultEncryptedBlob? wrappedVaultKey)
     {
         byte[] kek = Argon2idKeyDerivation.DeriveKek(masterPassword, parameters);
         try

@@ -1,6 +1,8 @@
 using System.Windows;
 using System.Windows.Input;
 using PasswordManager.App.Controls;
+using PasswordManager.App.Services;
+using PasswordManager.Core.Security;
 using PasswordManager.Core.Models;
 using PasswordManager.Core.Validation;
 
@@ -13,8 +15,11 @@ namespace PasswordManager.App;
 public partial class CredentialEditorWindow : Window
 {
     private readonly Action _userActivity;
+    private readonly bool _editing;
 
     public CredentialInput? Result { get; private set; }
+    internal SensitiveCharBuffer? ResultPassword { get; private set; }
+    internal bool KeepExistingPassword { get; private set; }
 
     public CredentialEditorWindow(CredentialInput? existing, Action userActivity)
     {
@@ -23,12 +28,13 @@ public partial class CredentialEditorWindow : Window
         UndoSuppression.Install(this);
         Loaded += (_, _) => TitleField.Focus();
 
+        _editing = existing is not null;
         if (existing is not null)
         {
             EditorHeading.Text = "Edit credential";
             TitleField.Text = existing.Title ?? string.Empty;
             UsernameField.Text = existing.Username ?? string.Empty;
-            SecretField.Password = existing.Password ?? string.Empty;
+            PasswordLabel.Text = "PASSWORD (leave blank to keep current password)";
             UrlField.Text = existing.Url ?? string.Empty;
             NotesField.Text = existing.Notes ?? string.Empty;
         }
@@ -40,42 +46,65 @@ public partial class CredentialEditorWindow : Window
 
     private void Save_Click(object sender, RoutedEventArgs e)
     {
-        var input = new CredentialInput
+        SensitiveCharBuffer? secret = null;
+        try
         {
-            Title = TitleField.Text,
-            Username = UsernameField.Text,
-            Password = SecretField.Password,
-            Url = UrlField.Text,
-            Notes = NotesField.Text
-        };
+            secret = PasswordInput.Take(SecretField);
+            var input = new CredentialInput
+            {
+                Title = TitleField.Text,
+                Username = UsernameField.Text,
+                Url = UrlField.Text,
+                Notes = NotesField.Text
+            };
 
-        ValidationResult validation = CredentialValidator.Validate(input);
-        if (!validation.IsValid)
-        {
-            EditorErrorText.Text = "Check the required title and password, and remove any invalid characters.";
-            EditorErrorText.Visibility = Visibility.Visible;
-            return;
+            bool keep = _editing && secret.Span.IsEmpty;
+            ValidationResult validation = CredentialValidator.Validate(input, secret.Span, keep);
+            if (!validation.IsValid)
+            {
+                EditorErrorText.Text = "Check the required fields. Re-enter the password if you want to change it.";
+                EditorErrorText.Visibility = Visibility.Visible;
+                return;
+            }
+
+            ForgetResult();
+            Result = input;
+            ResultPassword = secret;
+            KeepExistingPassword = keep;
+            secret = null;
+            DialogResult = true;
         }
-
-        Result = input;
-        DialogResult = true;
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException
+            or System.Security.Cryptography.CryptographicException or System.Runtime.InteropServices.ExternalException)
+        {
+            ForgetResult();
+            EditorErrorText.Text = "Unable to accept credential input. Re-enter the password.";
+            EditorErrorText.Visibility = Visibility.Visible;
+        }
+        finally { secret?.Dispose(); }
     }
 
     private void Cancel_Click(object sender, RoutedEventArgs e)
     {
-        Result = null;
+        ForgetResult();
         DialogResult = false;
     }
 
     public void CancelAndClose()
     {
         if (!IsVisible) return;
-        Result = null;
+        ForgetResult();
         // Not a successful save; the caller will discard this dialog.
         DialogResult = false;
     }
 
-    public void ForgetResult() => Result = null;
+    public void ForgetResult()
+    {
+        ResultPassword?.Dispose();
+        ResultPassword = null;
+        Result = null;
+        KeepExistingPassword = false;
+    }
 
     protected override void OnPreviewKeyDown(KeyEventArgs e)
     {

@@ -111,7 +111,7 @@ public static class VaultAesGcm
         {
             tag = DecodeExact(blob.Tag, ValidationLimits.GcmTagBytes);
             ciphertext = DecodeBounded(blob.Ciphertext, maxCiphertextBytes);
-            plaintext = new byte[ciphertext.Length];
+            plaintext = GC.AllocateArray<byte>(ciphertext.Length, pinned: true);
 
             using var aes = new AesGcm(key, ValidationLimits.GcmTagBytes);
             try
