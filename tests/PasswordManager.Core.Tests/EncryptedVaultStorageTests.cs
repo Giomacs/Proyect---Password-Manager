@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using PasswordManager.Core.Models;
 using PasswordManager.Core.Storage;
+using PasswordManager.Core.Security;
 using Xunit;
 
 namespace PasswordManager.Core.Tests;
@@ -56,9 +57,8 @@ public sealed class EncryptedVaultStorageTests
         using (UnlockedVault opened = NewVault(repo))
         {
             id = opened.AddCredential(Example());
-            Assert.True(opened.HasUnsavedChanges);
-            opened.Save();
             Assert.False(opened.HasUnsavedChanges);
+            opened.Save(); // Compatibility verification, not a pending write.
         }
 
         string stored = File.ReadAllText(directory.VaultFile);
@@ -149,17 +149,17 @@ public sealed class EncryptedVaultStorageTests
     }
 
     [Fact]
-    public void UncommittedEdits_AreNotWrittenToDisk()
+    public void MutationsPersistWithoutExplicitSave()
     {
         using var directory = new TemporaryVaultDirectory();
         var repo = Repository(directory);
         using (UnlockedVault vault = NewVault(repo))
         {
             vault.AddCredential(Example());
-            // Without Save(), closing discards the in-memory changes.
+            // Write-through mutations persist without Save().
         }
         using var reopened = repo.Open(Master);
-        Assert.Empty(reopened.ListEntries());
+        Assert.Equal("Example Website", Assert.Single(reopened.ListEntries()).Title);
     }
 
     [Fact]
@@ -227,20 +227,35 @@ public sealed class EncryptedVaultStorageTests
             vault.Save();
             byte[] before = File.ReadAllBytes(directory.VaultFile);
 
-            // Stay under the per-record limit, but exceed the 8 MiB whole-vault limit.
-            string largeNote = new('N', 15_000);
-            for (int i = 0; i < 440; i++)
+            // Build a fully authenticated oversized candidate without hundreds
+            // of disk commits. Exercise the same bounded atomic write path.
+            var store = new VaultFileStore(directory.Path);
+            VaultFileDocument candidate;
+            VaultFileStamp stamp;
+            using (var snapshot = store.ReadSnapshot())
             {
-                vault.AddCredential(new CredentialInput
-                {
-                    Title = "Oversize " + i.ToString(),
-                    Password = "test-only-secret",
-                    Notes = largeNote
-                });
+                candidate = snapshot.Document;
+                stamp = snapshot.Stamp;
             }
-
-            Assert.Throws<InvalidDataException>(() => vault.Save());
-            Assert.True(vault.HasUnsavedChanges);
+            byte[] key = VaultKeyManager.UnwrapVaultKey(Master, candidate.Kdf!, candidate.WrappedVaultKey);
+            try
+            {
+                var index = UnlockedVault.DecryptIndex(key, candidate.Index);
+                string largeNote = new('N', 15_000);
+                for (int i = 0; i < 440; i++)
+                {
+                    var metadata = new CredentialInput { Title = "Oversize " + i, Notes = largeNote };
+                    var record = SensitiveRecordJson.Encrypt(key, Guid.NewGuid(), metadata, "test-only-secret".AsSpan());
+                    candidate.Records!.Add(record);
+                    index.Entries!.Add(new VaultIndexEntry { Id = record.Id, Title = metadata.Title,
+                        Username = string.Empty, CiphertextSha256 = RecordIntegrity.Fingerprint(record) });
+                }
+                UnlockedVault.VerifyIndex(index, candidate.Records!);
+                candidate.Index = UnlockedVault.EncryptIndex(key, index);
+                Assert.Throws<InvalidDataException>(() => store.Write(candidate, false, stamp));
+            }
+            finally { CryptographicOperations.ZeroMemory(key); }
+            Assert.False(vault.HasUnsavedChanges);
             Assert.True(before.SequenceEqual(File.ReadAllBytes(directory.VaultFile)));
         }
 

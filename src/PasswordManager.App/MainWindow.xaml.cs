@@ -1,4 +1,4 @@
-﻿using System.ComponentModel;
+using System.ComponentModel;
 using System.IO;
 using System.Security.Cryptography;
 using System.Windows;
@@ -41,6 +41,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _uiTimer;
     private IReadOnlyList<VaultEntrySummary> _entries = Array.Empty<VaultEntrySummary>();
     private CredentialEditorWindow? _activeEditor;
+    private bool _missingVaultWarning;
 
     public MainWindow()
     {
@@ -179,16 +180,27 @@ public partial class MainWindow : Window
 
         VaultView.Visibility = Visibility.Collapsed;
         AutoLockBadge.Visibility = Visibility.Collapsed;
-        if (_session.VaultExists)
+        if (!_session.CanCreateVault)
         {
             CreateView.Visibility = Visibility.Collapsed;
-            if (UnlockView.Visibility != Visibility.Visible)
+            bool enteringUnlock = UnlockView.Visibility != Visibility.Visible;
+            UnlockView.Visibility = Visibility.Visible;
+            if (!_session.VaultExists)
             {
-                UnlockErrorText.Visibility = Visibility.Collapsed;
-                UnlockView.Visibility = Visibility.Visible;
-                UpdateRetryDisplay();
+                _missingVaultWarning = true;
+                UnlockMasterBox.Clear();
+                UnlockErrorText.Text = "The vault file is missing or inaccessible. Close the application and restore your encrypted backup.";
+                UnlockErrorText.Visibility = Visibility.Visible;
+            }
+            else if (enteringUnlock || _missingVaultWarning)
+            {
+                _missingVaultWarning = false;
+                bool integrityFailure = _session.LastLockReason is VaultLockReason.IntegrityFailure or VaultLockReason.StorageFailure;
+                UnlockErrorText.Text = "The vault was locked because its integrity could not be verified. Check the encrypted vault before unlocking again.";
+                UnlockErrorText.Visibility = integrityFailure ? Visibility.Visible : Visibility.Collapsed;
                 UnlockMasterBox.Focus();
             }
+            UpdateRetryDisplay();
         }
         else
         {
@@ -270,8 +282,10 @@ public partial class MainWindow : Window
     {
         TimeSpan retry = _session.UnlockRetryAfter;
         bool blocked = retry > TimeSpan.Zero;
-        UnlockButton.IsEnabled = !blocked;
-        RetryText.Text = blocked
+        bool available = _session.VaultExists;
+        UnlockMasterBox.IsEnabled = available;
+        UnlockButton.IsEnabled = available && !blocked;
+        RetryText.Text = available && blocked
             ? $"Try again in {Math.Ceiling(retry.TotalSeconds):0} second(s)."
             : string.Empty;
     }
@@ -323,7 +337,8 @@ public partial class MainWindow : Window
             // Never leave stale credential details visible after a read failure.
             EntryList.ItemsSource = null;
             _entries = Array.Empty<VaultEntrySummary>();
-            _session.Lock();
+            // Preserve the Core integrity-failure reason if it already locked.
+            if (_session.IsUnlocked) _session.Lock();
             UpdateViewFromSession();
         }
     }
@@ -551,5 +566,5 @@ public partial class MainWindow : Window
     private static bool IsExpectedUiError(Exception error)
         => error is CryptographicException or InvalidDataException or IOException
             or UnauthorizedAccessException or ArgumentException or InvalidOperationException or KeyNotFoundException
-            or System.Runtime.InteropServices.ExternalException;
+            or System.Runtime.InteropServices.ExternalException or System.Security.SecurityException;
 }

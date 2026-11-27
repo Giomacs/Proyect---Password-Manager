@@ -7,20 +7,34 @@ namespace PasswordManager.Core.Storage;
 
 /// <summary>
 /// Entry point for creating or reopening the single offline vault.
-/// Session lifetime and auto-lock policies will be added in Section 4.
+/// Migrates existing SPM1 vaults without changing the encrypted format.
 /// </summary>
 public sealed class VaultRepository
 {
     private readonly VaultFileStore _store;
+    private bool _enrollmentSeen;
 
     public VaultRepository() : this(new VaultFileStore()) { }
 
     // Isolated test directory only, not available to the WPF application.
     internal VaultRepository(string testDirectory) : this(new VaultFileStore(testDirectory)) { }
 
-    private VaultRepository(VaultFileStore store) => _store = store;
+    private VaultRepository(VaultFileStore store)
+    {
+        _store = store;
+        _enrollmentSeen = !store.CanCreate;
+    }
 
     public bool VaultExists => _store.Exists;
+    public bool CanCreateVault
+    {
+        get
+        {
+            if (!_store.CanCreate) _enrollmentSeen = true;
+            return !_enrollmentSeen;
+        }
+    }
+    internal string VaultDirectory => _store.Folder;
 
     public UnlockedVault CreateNew(string masterPassword)
         => CreateNew(masterPassword.AsSpan());
@@ -44,6 +58,7 @@ public sealed class VaultRepository
         try
         {
             heldLock = _store.AcquireLock();
+            if (!CanCreateVault) throw new IOException("Vault already exists or requires recovery.");
             vaultKey = VaultKeyManager.GenerateVaultKey();
             Argon2idKeyDerivation.ValidateParameters(parameters);
             VaultEncryptedBlob wrapped = VaultKeyManager.WrapVaultKey(masterPassword, parameters, vaultKey);
@@ -60,19 +75,19 @@ public sealed class VaultRepository
                 Records = new List<VaultEncryptedRecord>()
             };
 
-            var opened = new UnlockedVault(_store, heldLock, vaultKey, document, index);
+            VaultFileStamp stamp = _store.Write(document, createOnly: true);
+            _enrollmentSeen = true;
+            _store.EnsureEnrollment();
+            using (var verified = _store.ReadSnapshot())
+            {
+                if (verified.Stamp.Sha256 != stamp.Sha256)
+                    throw new InvalidDataException("Vault changed during authentication.");
+                stamp = verified.Stamp;
+            }
+            var opened = new UnlockedVault(_store, heldLock, vaultKey, stamp);
             heldLock = null;
             vaultKey = Array.Empty<byte>();
-            try
-            {
-                _store.Write(document, createOnly: true);
-                return opened;
-            }
-            catch
-            {
-                opened.Dispose();
-                throw;
-            }
+            return opened;
         }
         finally
         {
@@ -94,14 +109,25 @@ public sealed class VaultRepository
         try
         {
             heldLock = _store.AcquireLock();
-            VaultFileDocument document = _store.Read();
-            vaultKey = VaultKeyManager.UnwrapVaultKey(
-                masterPassword, document.Kdf!, document.WrappedVaultKey);
-
-            VaultIndexDocument index = UnlockedVault.DecryptIndex(vaultKey, document.Index);
-            UnlockedVault.VerifyIndex(index, document.Records!);
-
-            var opened = new UnlockedVault(_store, heldLock, vaultKey, document, index);
+            VaultFileStamp stamp;
+            using (var snapshot = _store.ReadSnapshot(enrolled: false))
+            {
+                _enrollmentSeen = true;
+                VaultFileDocument document = snapshot.Document;
+                vaultKey = VaultKeyManager.UnwrapVaultKey(
+                    masterPassword, document.Kdf!, document.WrappedVaultKey);
+                VaultIndexDocument index = UnlockedVault.DecryptIndex(vaultKey, document.Index);
+                UnlockedVault.VerifyIndex(index, document.Records!);
+                stamp = snapshot.Stamp;
+            }
+            _store.EnsureEnrollment();
+            using (var verified = _store.ReadSnapshot())
+            {
+                if (verified.Stamp.Sha256 != stamp.Sha256)
+                    throw new InvalidDataException("Vault changed during authentication.");
+                stamp = verified.Stamp;
+            }
+            var opened = new UnlockedVault(_store, heldLock, vaultKey, stamp);
             heldLock = null;
             vaultKey = Array.Empty<byte>();
             return opened;

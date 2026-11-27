@@ -19,6 +19,10 @@ public sealed class VaultSessionManager : IDisposable
     private readonly VaultRepository _repository;
     private readonly ISessionClock _clock;
     private readonly Timer? _timer;
+    private readonly bool _watchFileChanges;
+    private FileSystemWatcher? _watcher;
+    private long _lastIntegrityCheck;
+    private static readonly TimeSpan IntegrityCheckInterval = TimeSpan.FromSeconds(5);
     private UnlockedVault? _vault;
     private TimeSpan _inactivityTimeout;
     private long _lastActivity;
@@ -41,12 +45,13 @@ public sealed class VaultSessionManager : IDisposable
     /// repository and a controllable monotonic clock.
     /// </summary>
     internal VaultSessionManager(VaultRepository repository, ISessionClock clock,
-        TimeSpan inactivityTimeout, bool startBackgroundTimer)
+        TimeSpan inactivityTimeout, bool startBackgroundTimer, bool watchFileChanges = true)
     {
         _repository = repository ?? throw new ArgumentNullException(nameof(repository));
         _clock = clock ?? throw new ArgumentNullException(nameof(clock));
         ValidateTimeout(inactivityTimeout);
         _inactivityTimeout = inactivityTimeout;
+        _watchFileChanges = startBackgroundTimer && watchFileChanges;
 
         if (startBackgroundTimer)
         {
@@ -61,6 +66,11 @@ public sealed class VaultSessionManager : IDisposable
     public bool VaultExists
     {
         get { lock (_gate) { EnsureNotDisposed(); return _repository.VaultExists; } }
+    }
+
+    public bool CanCreateVault
+    {
+        get { lock (_gate) { EnsureNotDisposed(); return _repository.CanCreateVault; } }
     }
 
     public bool IsUnlocked
@@ -186,7 +196,7 @@ public sealed class VaultSessionManager : IDisposable
 
     /// <summary>
     /// Releases the session's key material and the vault lock. Idempotent.
-    /// No automatic save is required because successful mutations save first.
+    /// No automatic save is required because mutations commit before returning.
     /// </summary>
     public void Lock()
     {
@@ -234,12 +244,7 @@ public sealed class VaultSessionManager : IDisposable
                 MarkActivity();
                 return result;
             }
-            catch (CryptographicException)
-            {
-                LockCore(VaultLockReason.IntegrityFailure);
-                throw;
-            }
-            catch (InvalidDataException)
+            catch (Exception ex) when (IsIntegrityError(ex))
             {
                 LockCore(VaultLockReason.IntegrityFailure);
                 throw;
@@ -262,12 +267,7 @@ public sealed class VaultSessionManager : IDisposable
                 MarkActivity();
                 return result;
             }
-            catch (CryptographicException)
-            {
-                LockCore(VaultLockReason.IntegrityFailure);
-                throw;
-            }
-            catch (InvalidDataException)
+            catch (Exception ex) when (IsIntegrityError(ex))
             {
                 LockCore(VaultLockReason.IntegrityFailure);
                 throw;
@@ -286,7 +286,7 @@ public sealed class VaultSessionManager : IDisposable
                 MarkActivity();
                 return result;
             }
-            catch (Exception ex) when (ex is CryptographicException or InvalidDataException or IOException or UnauthorizedAccessException)
+            catch (Exception ex) when (IsIntegrityError(ex))
             {
                 LockCore(VaultLockReason.IntegrityFailure);
                 throw;
@@ -304,7 +304,7 @@ public sealed class VaultSessionManager : IDisposable
                 vault.UsePassword(id, consumer);
                 MarkActivity();
             }
-            catch (Exception ex) when (ex is CryptographicException or InvalidDataException or IOException or UnauthorizedAccessException)
+            catch (Exception ex) when (IsIntegrityError(ex))
             {
                 LockCore(VaultLockReason.IntegrityFailure);
                 throw;
@@ -314,7 +314,7 @@ public sealed class VaultSessionManager : IDisposable
 
     /// <summary>
     /// Adds and persists a credential before returning its ID. A save failure
-    /// locks the session and leaves the previous on-disk vault intact.
+    /// locks the session. A failure before replacement preserves the previous file.
     /// </summary>
     internal Guid AddCredential(CredentialInput input)
         => AddCredential(input, input.Password.AsSpan());
@@ -326,12 +326,11 @@ public sealed class VaultSessionManager : IDisposable
             UnlockedVault vault = RequireUnlocked();
             Guid id;
             try { id = vault.AddCredential(input, password); }
-            catch (CryptographicException)
+            catch (Exception ex) when (IsIntegrityError(ex))
             {
                 LockCore(VaultLockReason.IntegrityFailure);
                 throw;
             }
-            SaveOrLock(vault);
             MarkActivity();
             return id;
         }
@@ -351,12 +350,11 @@ public sealed class VaultSessionManager : IDisposable
                 if (!vault.UpdateCredential(id, input, password, keepExistingPassword))
                     return false;
             }
-            catch (Exception ex) when (ex is CryptographicException or InvalidDataException)
+            catch (Exception ex) when (IsIntegrityError(ex))
             {
                 LockCore(VaultLockReason.IntegrityFailure);
                 throw;
             }
-            SaveOrLock(vault);
             MarkActivity();
             return true;
         }
@@ -367,9 +365,15 @@ public sealed class VaultSessionManager : IDisposable
         lock (_gate)
         {
             UnlockedVault vault = RequireUnlocked();
-            if (!vault.DeleteCredential(id))
-                return false;
-            SaveOrLock(vault);
+            try
+            {
+                if (!vault.DeleteCredential(id)) return false;
+            }
+            catch (Exception ex) when (IsIntegrityError(ex))
+            {
+                LockCore(VaultLockReason.IntegrityFailure);
+                throw;
+            }
             MarkActivity();
             return true;
         }
@@ -390,26 +394,78 @@ public sealed class VaultSessionManager : IDisposable
     private void Activate(UnlockedVault vault)
     {
         _vault = vault;
+        try
+        {
+            if (_watchFileChanges) StartWatcher();
+            // Closes the gap between authentication and watcher activation.
+            vault.VerifyCurrentFile();
+            _lastIntegrityCheck = _clock.GetTimestamp();
+        }
+        catch
+        {
+            LockCore(VaultLockReason.IntegrityFailure);
+            throw;
+        }
         _lastLockReason = VaultLockReason.None;
         _failedUnlocks = 0;
         _lastFailure = 0;
         MarkActivity();
     }
 
-    private void SaveOrLock(UnlockedVault vault)
+    private static bool IsIntegrityError(Exception ex) => ex is CryptographicException
+        or InvalidDataException or IOException or UnauthorizedAccessException or System.Security.SecurityException;
+
+    private void StartWatcher()
     {
-        try
+        // Monitor the directory rather than the file handle: atomic replacement
+        // changes the file object. Ignore unrelated files and temporary writes.
+        var watcher = new FileSystemWatcher(_repository.VaultDirectory)
         {
-            vault.Save();
-        }
-        catch
+            IncludeSubdirectories = false,
+            NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size |
+                NotifyFilters.CreationTime | NotifyFilters.Security | NotifyFilters.Attributes
+        };
+        _watcher = watcher;
+        watcher.Changed += OnWatchedChange;
+        watcher.Created += OnWatchedChange;
+        watcher.Deleted += OnWatchedChange;
+        watcher.Renamed += OnWatchedChange;
+        watcher.Error += OnWatcherError;
+        watcher.EnableRaisingEvents = true;
+    }
+
+    private static bool IsProtectedName(string? name) =>
+        string.Equals(name, VaultFileStore.FileName, StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(name, VaultFileStore.MarkerName, StringComparison.OrdinalIgnoreCase);
+
+    private void OnWatchedChange(object sender, FileSystemEventArgs args)
+    {
+        if (!IsProtectedName(args.Name) &&
+            !(args is RenamedEventArgs renamed && IsProtectedName(renamed.OldName))) return;
+        lock (_gate)
         {
-            // Do not leave dirty, uncommitted in-memory state accessible after
-            // a failure. VaultFileStore.Write preserves the last valid file.
-            try { LockCore(VaultLockReason.StorageFailure); }
-            catch (Exception) { /* Preserve the original storage exception. */ }
-            throw;
+            if (_disposed || !ReferenceEquals(sender, _watcher) || _vault is null) return;
+            // All app saves and watcher checks share _gate. Own replacement
+            // events see the new committed stamp, not a transient old one.
+            VerifyOrLock();
         }
+    }
+
+    private void OnWatcherError(object sender, ErrorEventArgs args)
+    {
+        lock (_gate)
+        {
+            if (_disposed || !ReferenceEquals(sender, _watcher) || _vault is null) return;
+            LockCore(VaultLockReason.IntegrityFailure);
+        }
+    }
+
+    private void VerifyOrLock()
+    {
+        if (_vault is null) return;
+        try { _vault.VerifyCurrentFile(); }
+        catch (Exception) { LockCore(VaultLockReason.IntegrityFailure); }
+        finally { _lastIntegrityCheck = _clock.GetTimestamp(); }
     }
 
     private UnlockedVault RequireUnlocked()
@@ -441,7 +497,13 @@ public sealed class VaultSessionManager : IDisposable
         UnlockedVault? vault = _vault;
         _vault = null; // Never expose an unlocked session after this point.
         _lastLockReason = reason;
-        vault?.Dispose(); // Zeros the vault key and releases the exclusive lock.
+        FileSystemWatcher? watcher = _watcher;
+        _watcher = null;
+        // Never allow a cleanup exception to escape a filesystem callback.
+        try { watcher?.Dispose(); }
+        catch (Exception) { }
+        try { vault?.Dispose(); } // Zero key and release exclusive lock.
+        catch (Exception) { }
     }
 
     private TimeSpan RemainingUnlockDelay()
@@ -462,7 +524,11 @@ public sealed class VaultSessionManager : IDisposable
             lock (_gate)
             {
                 if (!_disposed)
+                {
                     ExpireIfIdle();
+                    if (_vault is not null && _clock.GetElapsedTime(_lastIntegrityCheck) >= IntegrityCheckInterval)
+                        VerifyOrLock();
+                }
             }
         }
         catch (Exception)

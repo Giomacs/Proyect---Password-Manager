@@ -7,8 +7,8 @@ using PasswordManager.Core.Validation;
 namespace PasswordManager.Core.Storage;
 
 /// <summary>
-/// Authenticated, unlocked vault. Holds a vault key only until Dispose().
-/// Always dispose; Section 4 will own this object via a lockable session.
+/// Authenticated vault with write-through operations. Only a protected key
+/// and authenticated file identity are retained between operations.
 /// </summary>
 public sealed class UnlockedVault : IDisposable
 {
@@ -16,24 +16,21 @@ public sealed class UnlockedVault : IDisposable
     private readonly VaultFileStore _store;
     private readonly FileStream _heldLock;
     private readonly ProtectedVaultKey _vaultKey;
-    private VaultFileDocument _document;
-    private readonly VaultIndexDocument _index;
+    private VaultFileStamp _stamp;
     private bool _disposed;
-    private bool _dirty;
 
     internal UnlockedVault(VaultFileStore store, FileStream heldLock,
-        byte[] vaultKey, VaultFileDocument document, VaultIndexDocument index)
+        byte[] vaultKey, VaultFileStamp stamp)
     {
         _store = store;
         _heldLock = heldLock;
         _vaultKey = new ProtectedVaultKey(vaultKey);
-        _document = document;
-        _index = index;
+        _stamp = stamp;
     }
 
     public bool HasUnsavedChanges
     {
-        get { lock (_gate) { EnsureOpen(); return _dirty; } }
+        get { lock (_gate) { EnsureOpen(); return false; } }
     }
 
     /// <summary>
@@ -46,11 +43,14 @@ public sealed class UnlockedVault : IDisposable
         lock (_gate)
         {
             EnsureOpen();
-            var result = new List<VaultEntrySummary>(_index.Entries!.Count);
-            foreach (VaultIndexEntry entry in _index.Entries)
+            using var snapshot = _store.ReadSnapshot(_stamp);
+            VaultFileDocument document = snapshot.Document;
+            VaultIndexDocument index = ReadVerifiedIndex(document);
+            var result = new List<VaultEntrySummary>(index.Entries!.Count);
+            foreach (VaultIndexEntry entry in index.Entries)
             {
                 Guid id = Guid.ParseExact(entry.Id!, "D");
-                VaultEncryptedRecord record = _document.Records!
+                VaultEncryptedRecord record = document.Records!
                     .Find(item => RecordIdIs(item, id))
                     ?? throw new InvalidDataException("Vault record is missing.");
 
@@ -160,15 +160,19 @@ public sealed class UnlockedVault : IDisposable
         lock (_gate)
         {
             EnsureOpen();
+            using var snapshot = _store.ReadSnapshot(_stamp);
+            VaultFileDocument document = snapshot.Document;
+            VaultIndexDocument index = ReadVerifiedIndex(document);
             ValidateInput(input, password);
-            if (_document.Records!.Count >= ValidationLimits.VaultMaxRecords)
+            if (document.Records!.Count >= ValidationLimits.VaultMaxRecords)
                 throw new InvalidOperationException("Vault record limit reached.");
 
             Guid id = Guid.NewGuid();
             VaultEncryptedRecord encrypted = EncryptCredential(id, input, password);
-            _document.Records.Add(encrypted);
-            _index.Entries!.Add(ToIndexEntry(encrypted, input));
-            _dirty = true;
+            document.Records.Add(encrypted);
+            index.Entries!.Add(ToIndexEntry(encrypted, input));
+            snapshot.Dispose(); // Replacement requires releasing the read handle.
+            Commit(document, index);
             return id;
         }
     }
@@ -182,28 +186,32 @@ public sealed class UnlockedVault : IDisposable
         lock (_gate)
         {
             EnsureOpen();
+            using var snapshot = _store.ReadSnapshot(_stamp);
+            VaultFileDocument document = snapshot.Document;
+            VaultIndexDocument index = ReadVerifiedIndex(document);
             if (keepExistingPassword && !password.IsEmpty)
                 throw new ArgumentException("Conflicting password update.");
             ValidateInput(input, password, keepExistingPassword);
-            int position = _document.Records!.FindIndex(record => RecordIdIs(record, id));
+            int position = document.Records!.FindIndex(record => RecordIdIs(record, id));
             if (position < 0) return false;
 
-            int idx = _index.Entries!.FindIndex(entry => IndexIdIs(entry, id));
+            int idx = index.Entries!.FindIndex(entry => IndexIdIs(entry, id));
             if (idx < 0) throw new InvalidDataException("Vault index is inconsistent.");
 
             VaultEncryptedRecord encrypted;
             if (keepExistingPassword)
             {
-                using SensitiveCharBuffer previous = ReadSecret(_document.Records[position], _index.Entries[idx]);
+                using SensitiveCharBuffer previous = ReadSecret(document.Records[position], index.Entries[idx]);
                 encrypted = EncryptCredential(id, input, previous.Span);
             }
             else
             {
                 encrypted = EncryptCredential(id, input, password);
             }
-            _document.Records[position] = encrypted;
-            _index.Entries[idx] = ToIndexEntry(encrypted, input);
-            _dirty = true;
+            document.Records[position] = encrypted;
+            index.Entries[idx] = ToIndexEntry(encrypted, input);
+            snapshot.Dispose(); // Replacement requires releasing the read handle.
+            Commit(document, index);
             return true;
         }
     }
@@ -213,14 +221,18 @@ public sealed class UnlockedVault : IDisposable
         lock (_gate)
         {
             EnsureOpen();
-            int recordPos = _document.Records!.FindIndex(record => RecordIdIs(record, id));
+            using var snapshot = _store.ReadSnapshot(_stamp);
+            VaultFileDocument document = snapshot.Document;
+            VaultIndexDocument index = ReadVerifiedIndex(document);
+            int recordPos = document.Records!.FindIndex(record => RecordIdIs(record, id));
             if (recordPos < 0) return false;
-            int indexPos = _index.Entries!.FindIndex(entry => IndexIdIs(entry, id));
+            int indexPos = index.Entries!.FindIndex(entry => IndexIdIs(entry, id));
             if (indexPos < 0) throw new InvalidDataException("Vault index is inconsistent.");
 
-            _document.Records.RemoveAt(recordPos);
-            _index.Entries.RemoveAt(indexPos);
-            _dirty = true;
+            document.Records.RemoveAt(recordPos);
+            index.Entries.RemoveAt(indexPos);
+            snapshot.Dispose(); // Replacement requires releasing the read handle.
+            Commit(document, index);
             return true;
         }
     }
@@ -234,8 +246,11 @@ public sealed class UnlockedVault : IDisposable
         lock (_gate)
         {
             EnsureOpen();
-            VaultEncryptedRecord? record = _document.Records!.Find(r => RecordIdIs(r, id));
-            VaultIndexEntry? expected = _index.Entries!.Find(e => IndexIdIs(e, id));
+            using var snapshot = _store.ReadSnapshot(_stamp);
+            VaultFileDocument document = snapshot.Document;
+            VaultIndexDocument index = ReadVerifiedIndex(document);
+            VaultEncryptedRecord? record = document.Records!.Find(r => RecordIdIs(r, id));
+            VaultIndexEntry? expected = index.Entries!.Find(e => IndexIdIs(e, id));
             if (record is null || expected is null)
                 throw new KeyNotFoundException("Credential entry not found.");
 
@@ -262,9 +277,12 @@ public sealed class UnlockedVault : IDisposable
         lock (_gate)
         {
             EnsureOpen();
-            VaultEncryptedRecord record = _document.Records!.Find(r => RecordIdIs(r, id))
+            using var snapshot = _store.ReadSnapshot(_stamp);
+            VaultFileDocument document = snapshot.Document;
+            VaultIndexDocument index = ReadVerifiedIndex(document);
+            VaultEncryptedRecord record = document.Records!.Find(r => RecordIdIs(r, id))
                 ?? throw new KeyNotFoundException("Credential entry not found.");
-            VaultIndexEntry expected = _index.Entries!.Find(e => IndexIdIs(e, id))
+            VaultIndexEntry expected = index.Entries!.Find(e => IndexIdIs(e, id))
                 ?? throw new InvalidDataException("Vault record is missing.");
             byte[] plaintext = DecryptRecord(record);
             try
@@ -284,30 +302,35 @@ public sealed class UnlockedVault : IDisposable
         lock (_gate)
         {
             EnsureOpen();
-            if (_dirty) throw new InvalidOperationException("Save pending changes before copying.");
-            VaultFileDocument fresh = _store.Read();
-            // Detect a changed or rolled-back envelope during this session.
-            if (!SameBlob(fresh.Index, _document.Index) ||
-                !SameBlob(fresh.WrappedVaultKey, _document.WrappedVaultKey) ||
-                !SameKdf(fresh.Kdf!, _document.Kdf!))
-                throw new InvalidDataException("Vault changed outside the session.");
-            VerifyIndex(_index, fresh.Records!);
-            VaultEncryptedRecord record = fresh.Records!.Find(r => RecordIdIs(r, id))
+            using var snapshot = _store.ReadSnapshot(_stamp);
+            VaultFileDocument document = snapshot.Document;
+            VaultIndexDocument index = ReadVerifiedIndex(document);
+            VaultEncryptedRecord record = document.Records!.Find(r => RecordIdIs(r, id))
                 ?? throw new KeyNotFoundException("Credential entry not found.");
-            VaultIndexEntry expected = _index.Entries!.Find(e => IndexIdIs(e, id))
+            VaultIndexEntry expected = index.Entries!.Find(e => IndexIdIs(e, id))
                 ?? throw new InvalidDataException("Vault record is missing.");
             using SensitiveCharBuffer password = ReadSecret(record, expected);
             consumer(password.Span);
         }
     }
 
-    private static bool SameBlob(VaultEncryptedBlob? a, VaultEncryptedBlob? b)
-        => a is not null && b is not null && a.Nonce == b.Nonce &&
-            a.Ciphertext == b.Ciphertext && a.Tag == b.Tag;
+    private VaultIndexDocument ReadVerifiedIndex(VaultFileDocument document)
+    {
+        using var key = _vaultKey.Borrow();
+        VaultIndexDocument index = DecryptIndex(key.Span, document.Index);
+        VerifyIndex(index, document.Records!);
+        return index;
+    }
 
-    private static bool SameKdf(VaultKdfParameters a, VaultKdfParameters b)
-        => a.Salt == b.Salt && a.MemoryKiB == b.MemoryKiB &&
-            a.Iterations == b.Iterations && a.Parallelism == b.Parallelism;
+    internal void VerifyCurrentFile()
+    {
+        lock (_gate)
+        {
+            EnsureOpen();
+            using var snapshot = _store.ReadSnapshot(_stamp);
+            // Exact previously authenticated bytes, verified by the pinned digest.
+        }
+    }
 
     private SensitiveCharBuffer ReadSecret(VaultEncryptedRecord record, VaultIndexEntry expected)
     {
@@ -344,35 +367,15 @@ public sealed class UnlockedVault : IDisposable
         }
     }
 
-    /// <summary>
-    /// Commits the fully encrypted document. If replacement fails, the old
-    /// complete vault remains on disk and _dirty stays true for retry.
-    /// </summary>
-    public void Save()
+    // Kept for callers of the earlier API; writes now commit before returning.
+    public void Save() => VerifyCurrentFile();
+
+    private void Commit(VaultFileDocument document, VaultIndexDocument index)
     {
-        lock (_gate)
-        {
-            EnsureOpen();
-            if (!_dirty) return;
-
-            VerifyIndex(_index, _document.Records!);
-            VaultEncryptedBlob encryptedIndex;
-            using (var key = _vaultKey.Borrow())
-                encryptedIndex = EncryptIndex(key.Span, _index);
-            var replacement = new VaultFileDocument
-            {
-                Magic = "SPM1",
-                FormatVersion = 1,
-                Kdf = _document.Kdf,
-                WrappedVaultKey = _document.WrappedVaultKey,
-                Index = encryptedIndex,
-                Records = new List<VaultEncryptedRecord>(_document.Records!)
-            };
-
-            _store.Write(replacement, createOnly: false);
-            _document = replacement;
-            _dirty = false;
-        }
+        VerifyIndex(index, document.Records!);
+        using (var key = _vaultKey.Borrow())
+            document.Index = EncryptIndex(key.Span, index);
+        _stamp = _store.Write(document, createOnly: false, expected: _stamp);
     }
 
     public void Dispose()
@@ -382,8 +385,6 @@ public sealed class UnlockedVault : IDisposable
             if (_disposed) return;
             _disposed = true;
             _vaultKey.Dispose();
-            _index.Entries?.Clear();
-            _document.Records?.Clear();
             _heldLock.Dispose();
         }
         GC.SuppressFinalize(this);
