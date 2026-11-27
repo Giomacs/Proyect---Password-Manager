@@ -25,3 +25,16 @@ logs/
 # Local configuration / secrets
 .env
 *.local.json
+
+# Runtime state and audit files
+vault.auth
+vault.initialized
+vault.lock
+audit.key
+security.jsonl
+.vault-*.tmp
+.auth-*.tmp
+*.dmp
+*.dump
+*.core
+SPM-clipboard-diagnostic.log
