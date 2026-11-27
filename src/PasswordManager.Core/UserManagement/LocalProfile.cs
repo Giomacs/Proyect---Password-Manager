@@ -23,6 +23,54 @@ public static class LocalProfile
         return normalized == "default" ? root : Path.Combine(root, "profiles", "profile-" + normalized);
     }
 
+    /// <summary>Lists local profile identifiers, without opening vaults or creating directories.</summary>
+    public static IReadOnlyList<string> GetAvailableProfiles()
+        => Discover(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "SecurePasswordManager"));
+
+    internal static IReadOnlyList<string> Discover(string root)
+    {
+        string directory = Path.GetFullPath(Path.Combine(root, "profiles"));
+        // Do not enumerate through a junction or symbolic link, including ancestors.
+        for (DirectoryInfo? ancestor = new(directory); ancestor is not null; ancestor = ancestor.Parent)
+        {
+            try
+            {
+                FileAttributes attributes = File.GetAttributes(ancestor.FullName);
+                if ((attributes & FileAttributes.ReparsePoint) != 0 ||
+                    (attributes & FileAttributes.Directory) == 0)
+                    throw new IOException("Profile storage is not a regular directory.");
+            }
+            catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
+        }
+
+        var names = new SortedSet<string>(StringComparer.Ordinal) { "default" };
+        int examined = 0;
+        try
+        {
+            foreach (string path in Directory.EnumerateFileSystemEntries(directory))
+            {
+                // Bound enumeration even when the directory contains unrelated entries.
+                if (++examined > 1024) throw new IOException("Too many profile directory entries.");
+                FileAttributes attributes = File.GetAttributes(path);
+                if ((attributes & FileAttributes.Directory) == 0 ||
+                    (attributes & FileAttributes.ReparsePoint) != 0) continue;
+                string name = Path.GetFileName(path);
+                if (!name.StartsWith("profile-", StringComparison.OrdinalIgnoreCase)) continue;
+                string normalized;
+                try { normalized = Normalize(name[8..]); }
+                catch (ArgumentException) { continue; }
+                // Only list canonical directory names on case-sensitive filesystems.
+                if (!string.Equals(name, "profile-" + normalized,
+                    OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)) continue;
+                names.Add(normalized);
+            }
+        }
+        catch (DirectoryNotFoundException) when (!Directory.Exists(directory)) { }
+        return new[] { "default" }.Concat(names.Where(name => name != "default")).ToArray();
+    }
+
     internal static string CurrentOwner()
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Windows identity is required.");

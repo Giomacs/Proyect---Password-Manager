@@ -1,0 +1,33 @@
+<Window x:Class="PasswordManager.App.ProfileSelectionWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Select local profile" Width="510" SizeToContent="Height" MaxHeight="650"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize" ShowInTaskbar="False"
+        Background="{StaticResource CanvasBrush}" FontFamily="Segoe UI">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <Border Background="White" BorderBrush="{StaticResource LineBrush}" BorderThickness="1"
+                CornerRadius="16" Margin="20" Padding="24">
+            <StackPanel>
+                <TextBlock Text="Select a local profile" FontSize="25" FontWeight="Bold" />
+                <TextBlock Text="Each profile has its own encrypted vault and login delay. Selecting a profile does not unlock it."
+                           TextWrapping="Wrap" Foreground="{StaticResource MutedBrush}" Margin="0,8,0,14" />
+                <TextBlock Text="EXISTING PROFILE LOCATIONS" Style="{StaticResource FieldLabel}" />
+                <ListBox x:Name="ProfilesList" Height="146" BorderBrush="{StaticResource LineBrush}"
+                         FontSize="14" SelectionMode="Single" AutomationProperties.Name="Local profiles" />
+                <Button x:Name="OpenProfileButton" Content="Open selected profile" Click="OpenProfile_Click"
+                        Style="{StaticResource PrimaryButton}" Margin="0,10,0,0" />
+                <Border Height="1" Background="{StaticResource LineBrush}" Margin="0,18,0,3" />
+                <TextBlock Text="NEW OR NAMED PROFILE" Style="{StaticResource FieldLabel}" />
+                <TextBox x:Name="ProfileNameBox" MaxLength="33" AutomationProperties.Name="Profile name" />
+                <TextBlock Text="1–32 ASCII letters, numbers, hyphens or underscores; start with a letter or number. A new vault is only created after setting a password."
+                           Foreground="{StaticResource MutedBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,7,0,0" />
+                <Button x:Name="NamedProfileButton" Content="Continue with name" Click="NamedProfile_Click"
+                        Style="{StaticResource SecondaryButton}" Margin="0,10,0,0" />
+                <TextBlock x:Name="ProfileErrorText" Foreground="{StaticResource ErrorBrush}" TextWrapping="Wrap"
+                           Visibility="Collapsed" Margin="0,10,0,0" />
+                <Button Content="Cancel" IsCancel="True" Style="{StaticResource SecondaryButton}"
+                        HorizontalAlignment="Right" Margin="0,14,0,0" />
+            </StackPanel>
+        </Border>
+    </ScrollViewer>
+</Window>

@@ -37,21 +37,25 @@ public partial class MainWindow : Window
         private set => SetValue(EntryCardWidthProperty, value);
     }
 
-    private readonly VaultSessionManager _session;
+    private VaultSessionManager _session;
+    private string _profileName;
+    private bool _switchingProfile;
+    private bool _closing;
     private readonly PasswordClipboardGuard _clipboard;
     private readonly DispatcherTimer _uiTimer;
     private IReadOnlyList<VaultEntrySummary> _entries = Array.Empty<VaultEntrySummary>();
     private CredentialEditorWindow? _activeEditor;
     private bool _missingVaultWarning;
     private bool _invalidSearch;
-    private readonly string _normalTitle;
+    private string _normalTitle;
 
     public MainWindow()
     {
         InitializeComponent();
-        _session = VaultSessionManager.ForProfile(App.ProfileName);
-        if (App.ProfileName != "default") Title += " - " + App.ProfileName;
-        _normalTitle = Title;
+        _profileName = App.ProfileName;
+        _session = VaultSessionManager.ForProfile(_profileName);
+        _normalTitle = "Secure Password Manager - " + _profileName;
+        ProfileLabel.Text = "PROFILE: " + _profileName;
         _clipboard = new PasswordClipboardGuard();
         UndoSuppression.Install(this);
 
@@ -87,7 +91,13 @@ public partial class MainWindow : Window
     protected override void OnClosing(CancelEventArgs e)
     {
         base.OnClosing(e);
-        if (!e.Cancel) _clipboard.ClearIfStillOwned();
+        if (!e.Cancel)
+        {
+            _closing = true;
+            _clipboard.ClearIfStillOwned();
+            CreateMasterBox.Clear(); ConfirmMasterBox.Clear(); UnlockMasterBox.Clear();
+            ClearAlternativeFields();
+        }
     }
 
     protected override void OnClosed(EventArgs e)
@@ -107,8 +117,6 @@ public partial class MainWindow : Window
         // Refresh the visible countdown every second.
         UpdateAutoLockCountdown();
 
-        if (UnlockView.Visibility == Visibility.Visible)
-            UpdateRetryDisplay();
     }
 
     private void UpdateAutoLockCountdown()
@@ -161,8 +169,12 @@ public partial class MainWindow : Window
 
     private void UpdateViewFromSession()
     {
-        Title = _session.AuditHealthy ? _normalTitle : _normalTitle + " [Security log unavailable]";
-        if (_session.IsUnlocked)
+        bool auditHealthy = _session.AuditHealthy;
+        Title = auditHealthy ? _normalTitle : _normalTitle + " [Security log unavailable]";
+        AuditWarning.Visibility = auditHealthy ? Visibility.Collapsed : Visibility.Visible;
+        bool unlocked = _session.IsUnlocked;
+        SwitchProfileButton.IsEnabled = !unlocked && !_switchingProfile;
+        if (unlocked)
         {
             if (VaultView.Visibility != Visibility.Visible)
                 ShowVault();
@@ -172,6 +184,7 @@ public partial class MainWindow : Window
         bool wasInVault = VaultView.Visibility == Visibility.Visible;
         if (wasInVault)
         {
+            VaultView.Visibility = Visibility.Collapsed;
             // The lock can happen on a background Core timer, including
             // while the modal editor is open. Clear sensitive UI state.
             _activeEditor?.CancelAndClose();
@@ -179,6 +192,8 @@ public partial class MainWindow : Window
             EntryList.ItemsSource = null;
             _entries = Array.Empty<VaultEntrySummary>();
             SearchBox.Clear();
+            CountText.Text = "0 entries";
+            _invalidSearch = false;
             VaultStatusText.Text = string.Empty;
             UnlockMasterBox.Clear();
         }
@@ -215,6 +230,77 @@ public partial class MainWindow : Window
         }
     }
 
+    private void SwitchProfile_Click(object sender, RoutedEventArgs e)
+    {
+        // The Core session must be locked before a profile can be changed.
+        // Disabling the button is only a UI convenience; check again here.
+        if (_closing || _switchingProfile || _session.IsUnlocked || _activeEditor is not null) return;
+        _switchingProfile = true;
+        SwitchProfileButton.IsEnabled = false;
+        _uiTimer.Stop();
+        try
+        {
+            ClearProfileUi();
+            var selector = new ProfileSelectionWindow(_profileName) { Owner = this };
+            if (selector.ShowDialog() != true || _closing || selector.SelectedProfile is not string selected ||
+                StringComparer.Ordinal.Equals(selected, _profileName)) return;
+
+            // Construct a locked candidate first. No credential or key is carried
+            // from one profile to the next, and no existing vault is overwritten.
+            if (_session.IsUnlocked) return;
+            VaultSessionManager next = VaultSessionManager.ForProfile(selected);
+            try { _session.Dispose(); }
+            catch (Exception ex) { next.Dispose(); throw new Exception("Profile session cleanup failed.", ex); }
+            _session = next;
+            _profileName = selected;
+            _normalTitle = "Secure Password Manager - " + _profileName;
+            ProfileLabel.Text = "PROFILE: " + _profileName;
+            _missingVaultWarning = false;
+            TimeoutBox.SelectedIndex = 1; // new session uses the five-minute default
+            ConfigureEntryView(CredentialViewMode.List);
+        }
+        catch (Exception ex) when (IsExpectedUiError(ex))
+        {
+            // Avoid exception text, paths or credential information in the UI.
+            MessageBox.Show(this, "Unable to select the local profile. Check the profile storage and try again.",
+                "Secure Password Manager", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            _switchingProfile = false;
+            if (!_closing)
+            {
+                UpdateViewFromSession();
+                _uiTimer.Start();
+            }
+        }
+    }
+
+    private void ClearProfileUi()
+    {
+        // Hide the old view before clearing controls that raise change events.
+        VaultView.Visibility = Visibility.Collapsed;
+        CreateView.Visibility = Visibility.Collapsed;
+        UnlockView.Visibility = Visibility.Collapsed;
+        AutoLockBadge.Visibility = Visibility.Collapsed;
+        _clipboard.ClearIfStillOwned(); // keeps its retry timer if the clipboard is busy
+        CreateMasterBox.Clear(); ConfirmMasterBox.Clear(); UnlockMasterBox.Clear();
+        ClearAlternativeFields();
+        EntryList.ItemsSource = null;
+        _entries = Array.Empty<VaultEntrySummary>();
+        EntryList.SelectedItem = null;
+        SearchBox.Clear();
+        _invalidSearch = false;
+        CountText.Text = "0 entries";
+        CreateErrorText.Text = string.Empty;
+        CreateErrorText.Visibility = Visibility.Collapsed;
+        UnlockErrorText.Text = string.Empty;
+        UnlockErrorText.Visibility = Visibility.Collapsed;
+        RetryText.Text = string.Empty;
+        VaultStatusText.Text = string.Empty;
+        UpdateSelectionButtons();
+    }
+
     private void ShowVault()
     {
         CreateMasterBox.Clear();
@@ -228,7 +314,8 @@ public partial class MainWindow : Window
         VaultView.Visibility = Visibility.Visible;
         RefreshEntries();
         UpdateAutoLockCountdown();
-        SetVaultStatus("Vault unlocked. Passwords are masked and can be copied on request.");
+        if (_session.IsUnlocked)
+            SetVaultStatus("Vault unlocked. Passwords are masked and can be copied on request.");
     }
 
     private void CreateVault_Click(object sender, RoutedEventArgs e)
@@ -361,11 +448,7 @@ public partial class MainWindow : Window
             UnlockButton.IsEnabled = !blocked;
             ExistingAlternative.IsEnabled = !blocked;
             if (blocked) { UnlockMasterBox.Clear(); ExistingDuressBox.Clear(); ExistingConfirmDuressBox.Clear(); }
-            RetryText.Text = blocked
-                ? retry.TotalDays >= 1
-                    ? $"Try again in {(long)retry.TotalDays} day(s), {retry.Hours:00}:{retry.Minutes:00}:{retry.Seconds:00}."
-                    : $"Try again in {Math.Ceiling(retry.TotalSeconds):0} second(s)."
-                : string.Empty;
+            RetryText.Text = blocked ? FormatRetry(retry) : string.Empty;
         }
         catch (Exception ex) when (IsExpectedUiError(ex))
         {
@@ -376,6 +459,16 @@ public partial class MainWindow : Window
             ExistingDuressBox.Clear(); ExistingConfirmDuressBox.Clear();
             RetryText.Text = "Authentication state is unavailable or invalid. Access is disabled. Restore a matching trusted backup with the app closed.";
         }
+    }
+
+    private static string FormatRetry(TimeSpan retry)
+    {
+        TimeSpan rounded = TimeSpan.FromSeconds(Math.Ceiling(retry.TotalSeconds));
+        if (rounded.TotalDays >= 1)
+            return $"Try again in {rounded.Days} day(s), {rounded.Hours:00}:{rounded.Minutes:00}:{rounded.Seconds:00}.";
+        if (rounded.TotalMinutes >= 1)
+            return $"Try again in {rounded.Hours:00}:{rounded.Minutes:00}:{rounded.Seconds:00}.";
+        return $"Try again in {rounded.TotalSeconds:0} second(s).";
     }
 
     private void ShowCreateError(string message)
