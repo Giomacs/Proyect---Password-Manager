@@ -143,16 +143,18 @@ public sealed class VaultIntegrityMonitoringTests
     }
 
     [Fact]
-    public void LegacyVaultAcquiresMarkerOnlyAfterSuccessfulUnlock()
+    public void LegacyVaultMigratesAuthenticationStateBeforeFirstAttempt()
     {
         using var dir = new TestDirectory();
         var repo = new VaultRepository(dir.Path);
         Guid id = Seed(repo);
         byte[] before = File.ReadAllBytes(dir.VaultFile);
         File.Delete(dir.Marker);
+        File.Delete(System.IO.Path.Combine(dir.Path, "vault.auth"));
         var restarted = new VaultRepository(dir.Path);
         Assert.ThrowsAny<System.Security.Cryptography.CryptographicException>(() => restarted.Open("Wrong-Synthetic-Master-Password"));
-        Assert.False(File.Exists(dir.Marker));
+        Assert.True(File.Exists(dir.Marker));
+        Assert.True(File.Exists(System.IO.Path.Combine(dir.Path, "vault.auth")));
         using var session = Open(restarted);
         Assert.True(File.Exists(dir.Marker));
         Assert.Equal(before, File.ReadAllBytes(dir.VaultFile));

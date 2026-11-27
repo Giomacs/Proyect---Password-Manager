@@ -120,11 +120,13 @@ public sealed class VaultSessionManagerTests
 
         Assert.Throws<CryptographicException>(() => session.Unlock(Incorrect));
         Assert.Throws<CryptographicException>(() => session.Unlock(Incorrect));
-        Assert.Equal(TimeSpan.FromSeconds(1), session.UnlockRetryAfter);
+        Assert.Equal(TimeSpan.Zero, session.UnlockRetryAfter);
+        Assert.Throws<CryptographicException>(() => session.Unlock(Incorrect));
+        Assert.Equal(TimeSpan.FromSeconds(5), session.UnlockRetryAfter);
         Assert.Throws<InvalidOperationException>(() => session.Unlock(Master));
         Assert.False(session.IsUnlocked);
 
-        clock.Advance(TimeSpan.FromSeconds(1));
+        clock.Advance(TimeSpan.FromSeconds(5));
         Assert.Equal(TimeSpan.Zero, session.UnlockRetryAfter);
         session.Unlock(Master);
         Assert.True(session.IsUnlocked);
@@ -363,6 +365,8 @@ public sealed class VaultSessionManagerTests
     private sealed class ManualClock : ISessionClock
     {
         private long _ticks;
+        private readonly DateTimeOffset _origin = DateTimeOffset.UtcNow;
+        public DateTimeOffset UtcNow => _origin.AddTicks(_ticks);
         public long GetTimestamp() => _ticks;
         public TimeSpan GetElapsedTime(long sinceTimestamp)
             => TimeSpan.FromTicks(_ticks - sinceTimestamp);

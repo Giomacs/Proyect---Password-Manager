@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using PasswordManager.Core.Models;
 using PasswordManager.Core.Validation;
+using PasswordManager.Core.UserManagement;
 
 namespace PasswordManager.Core.Storage;
 
@@ -26,6 +27,7 @@ internal sealed class VaultFileStore
     private readonly string _path;
     private readonly string _lockPath;
     private readonly string _markerPath;
+    internal string Owner { get; }
 
     public VaultFileStore() : this(Path.Combine(Environment.GetFolderPath(
         Environment.SpecialFolder.LocalApplicationData), "SecurePasswordManager")) { }
@@ -33,6 +35,7 @@ internal sealed class VaultFileStore
     internal VaultFileStore(string directory)
     {
         if (string.IsNullOrWhiteSpace(directory)) throw new ArgumentException("Invalid storage directory.");
+        Owner = LocalProfile.CurrentOwner();
         _folder = Path.GetFullPath(directory);
         _path = Path.Combine(_folder, FileName);
         _lockPath = Path.Combine(_folder, "vault.lock");
@@ -51,15 +54,40 @@ internal sealed class VaultFileStore
             try
             {
                 RejectAncestorLinks();
-                return !PathPresent(_path) && !PathPresent(_markerPath);
+                RequireOwner();
+                return !PathPresent(_path) && !PathPresent(_markerPath) && !AuthStatePresent();
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
             { return false; }
         }
     }
 
+    internal void RequireOwner()
+    {
+        if (!StringComparer.Ordinal.Equals(Owner, LocalProfile.CurrentOwner()))
+            throw new UnauthorizedAccessException("Vault access denied.");
+    }
+
+    internal bool AuthStatePresent()
+    {
+        RequireOwner();
+        RejectAncestorLinks();
+        string path = Path.Combine(_folder, AuthenticationStateStore.FileName);
+        RejectLinkIfPresent(path);
+        return PathPresent(path);
+    }
+
+    internal void VerifyAuxiliaryPath(string path)
+    {
+        RequireOwner();
+        RejectAncestorLinks();
+        RejectLinkIfPresent(path);
+        VaultFilePermissions.VerifyDirectory(_folder);
+    }
+
     internal FileStream AcquireLock()
     {
+        RequireOwner();
         RejectAncestorLinks();
         Directory.CreateDirectory(_folder);
         RejectAncestorLinks();
@@ -78,7 +106,7 @@ internal sealed class VaultFileStore
         }
     }
 
-    // Older SPM1 vaults acquire the marker only after successful authentication.
+    // Legacy vaults are enrolled before their first charged authentication attempt.
     internal void EnsureEnrollment()
     {
         RejectAncestorLinks();
@@ -96,21 +124,68 @@ internal sealed class VaultFileStore
 
     internal void CheckEnrollment(bool checkPermissions = true)
     {
+        if (EnrollmentVersion(checkPermissions) == 0)
+            throw new FileNotFoundException("Vault enrollment is missing.");
+    }
+
+    internal int EnrollmentVersion(bool checkPermissions = true)
+    {
+        RequireOwner();
         RejectAncestorLinks();
         RejectLinkIfPresent(_markerPath);
-        using var stream = new FileStream(_markerPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (!PathPresent(_markerPath)) return 0;
+        using var stream = new FileStream(_markerPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
         Span<byte> marker = stackalloc byte[5];
         if (stream.Length != marker.Length) throw new InvalidDataException("Invalid vault enrollment.");
         stream.ReadExactly(marker);
-        if (!marker.SequenceEqual("SPM1\n"u8) || stream.ReadByte() != -1)
-            throw new InvalidDataException("Invalid vault enrollment.");
+        if (stream.ReadByte() != -1) throw new InvalidDataException("Invalid vault enrollment.");
         if (checkPermissions) VaultFilePermissions.VerifyFile(stream);
+        if (marker.SequenceEqual("SPM1\n"u8)) return 1;
+        if (marker.SequenceEqual("SPM2\n"u8)) return 2;
+        throw new InvalidDataException("Invalid vault enrollment.");
+    }
+
+    internal void EnablePersistentAuthentication()
+    {
+        if (EnrollmentVersion() != 2)
+            WriteAuxiliaryFile(MarkerName, "SPM2\n"u8);
+    }
+
+    // Only fixed auxiliary filenames; a flushed same-directory replacement.
+    // Caller holds the cooperative vault lock.
+    internal void WriteAuxiliaryFile(string name, ReadOnlySpan<byte> data)
+    {
+        if (name != MarkerName && name != AuthenticationStateStore.FileName)
+            throw new ArgumentException("Invalid auxiliary file.");
+        string path = Path.Combine(_folder, name);
+        VerifyAuxiliaryPath(path);
+        string temporary = Path.Combine(_folder, ".auth-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(16)) + ".tmp");
+        try
+        {
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(data);
+                stream.Flush(flushToDisk: true);
+            }
+            VaultFilePermissions.HardenFile(temporary);
+            VerifyAuxiliaryPath(path);
+            if (PathPresent(path)) File.Replace(temporary, path, null);
+            else File.Move(temporary, path);
+            VaultFilePermissions.VerifyFile(path);
+        }
+        finally
+        {
+            try { File.Delete(temporary); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
     }
 
     // Hold a read-only handle denying ordinary writes/deletion while a record
     // is in use. The caller must dispose it before atomic replacement.
     internal VaultReadSnapshot ReadSnapshot(VaultFileStamp? expected = null, bool enrolled = true)
     {
+        RequireOwner();
         RejectAncestorLinks();
         RejectLinkIfPresent(_path);
         if (enrolled)
@@ -150,6 +225,7 @@ internal sealed class VaultFileStore
 
     internal VaultFileStamp Write(VaultFileDocument document, bool createOnly, VaultFileStamp? expected = null)
     {
+        RequireOwner();
         RejectAncestorLinks();
         VaultFilePermissions.VerifyDirectory(_folder);
         if (!VaultDocumentValidator.Validate(document).IsValid)

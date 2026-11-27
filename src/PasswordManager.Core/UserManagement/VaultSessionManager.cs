@@ -6,7 +6,7 @@ using PasswordManager.Core.Storage;
 namespace PasswordManager.Core.UserManagement;
 
 /// <summary>
-/// Single-user offline session boundary for the WPF application.
+/// Single-profile authenticated session boundary for the WPF application.
 /// Does not expose UnlockedVault or raw encryption keys to callers.
 /// All credential operations are checked while holding the session lock.
 /// </summary>
@@ -26,8 +26,6 @@ public sealed class VaultSessionManager : IDisposable
     private UnlockedVault? _vault;
     private TimeSpan _inactivityTimeout;
     private long _lastActivity;
-    private long _lastFailure;
-    private int _failedUnlocks;
     private VaultLockReason _lastLockReason = VaultLockReason.None;
     private bool _disposed;
 
@@ -39,6 +37,10 @@ public sealed class VaultSessionManager : IDisposable
         : this(new VaultRepository(), new StopwatchSessionClock(),
             inactivityTimeout ?? DefaultInactivityTimeout, startBackgroundTimer: true)
     { }
+
+    public static VaultSessionManager ForProfile(string name, TimeSpan? inactivityTimeout = null)
+        => new(VaultRepository.ForProfile(name), new StopwatchSessionClock(),
+            inactivityTimeout ?? DefaultInactivityTimeout, startBackgroundTimer: true);
 
     /// <summary>
     /// Only used by the internal test assembly to inject a temporary vault
@@ -130,8 +132,7 @@ public sealed class VaultSessionManager : IDisposable
     }
 
     /// <summary>
-    /// UI-only throttle. Does not defend against offline guesses and can be
-    /// reset by restarting the process; Argon2id is the offline control.
+    /// Persisted admission delay. Argon2id remains the offline guessing control.
     /// </summary>
     public TimeSpan UnlockRetryAfter
     {
@@ -140,7 +141,7 @@ public sealed class VaultSessionManager : IDisposable
             lock (_gate)
             {
                 EnsureNotDisposed();
-                return RemainingUnlockDelay();
+                return _vault is not null ? TimeSpan.Zero : _repository.UnlockRetryAfter(_clock.UtcNow);
             }
         }
     }
@@ -175,22 +176,8 @@ public sealed class VaultSessionManager : IDisposable
         lock (_gate)
         {
             RequireLocked();
-            if (RemainingUnlockDelay() > TimeSpan.Zero)
-                throw new InvalidOperationException("Unlock is temporarily unavailable.");
-
-            try
-            {
-                UnlockedVault vault = _repository.Open(masterPassword);
-                Activate(vault);
-            }
-            catch (Exception ex) when (ex is CryptographicException or ArgumentException)
-            {
-                // A too-short/invalid candidate is also a failed unlock. Do
-                // not allow a distinct user-facing error for that condition.
-                _failedUnlocks = Math.Min(_failedUnlocks + 1, 10);
-                _lastFailure = _clock.GetTimestamp();
-                throw new CryptographicException("Unable to unlock the vault.");
-            }
+            UnlockedVault vault = _repository.Open(masterPassword, _clock);
+            Activate(vault);
         }
     }
 
@@ -407,8 +394,6 @@ public sealed class VaultSessionManager : IDisposable
             throw;
         }
         _lastLockReason = VaultLockReason.None;
-        _failedUnlocks = 0;
-        _lastFailure = 0;
         MarkActivity();
     }
 
@@ -436,7 +421,8 @@ public sealed class VaultSessionManager : IDisposable
 
     private static bool IsProtectedName(string? name) =>
         string.Equals(name, VaultFileStore.FileName, StringComparison.OrdinalIgnoreCase) ||
-        string.Equals(name, VaultFileStore.MarkerName, StringComparison.OrdinalIgnoreCase);
+        string.Equals(name, VaultFileStore.MarkerName, StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(name, AuthenticationStateStore.FileName, StringComparison.OrdinalIgnoreCase);
 
     private void OnWatchedChange(object sender, FileSystemEventArgs args)
     {
@@ -504,17 +490,6 @@ public sealed class VaultSessionManager : IDisposable
         catch (Exception) { }
         try { vault?.Dispose(); } // Zero key and release exclusive lock.
         catch (Exception) { }
-    }
-
-    private TimeSpan RemainingUnlockDelay()
-    {
-        // First failed attempt has no delay, then 1, 2, 4, 8 seconds maximum.
-        if (_failedUnlocks < 2)
-            return TimeSpan.Zero;
-        int seconds = 1 << Math.Min(_failedUnlocks - 2, 3);
-        TimeSpan elapsed = _clock.GetElapsedTime(_lastFailure);
-        TimeSpan remaining = TimeSpan.FromSeconds(seconds) - elapsed;
-        return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
     }
 
     private void OnTimer()

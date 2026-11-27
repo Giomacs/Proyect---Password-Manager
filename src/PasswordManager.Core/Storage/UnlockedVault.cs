@@ -17,13 +17,19 @@ public sealed class UnlockedVault : IDisposable
     private readonly FileStream _heldLock;
     private readonly ProtectedVaultKey _vaultKey;
     private VaultFileStamp _stamp;
+    private readonly AuthenticationStateStore _authentication;
+    private readonly string _authenticationFingerprint;
     private bool _disposed;
 
     internal UnlockedVault(VaultFileStore store, FileStream heldLock,
-        byte[] vaultKey, VaultFileStamp stamp)
+        byte[] vaultKey, VaultFileStamp stamp, AuthenticationStateStore authentication, string authenticationFingerprint)
     {
         _store = store;
         _heldLock = heldLock;
+        _authentication = authentication;
+        _authenticationFingerprint = authenticationFingerprint;
+        if (!StringComparer.Ordinal.Equals(_authenticationFingerprint, authentication.Fingerprint()))
+            throw new InvalidDataException("Authentication state changed.");
         _vaultKey = new ProtectedVaultKey(vaultKey);
         _stamp = stamp;
     }
@@ -457,5 +463,8 @@ public sealed class UnlockedVault : IDisposable
     {
         if (_disposed)
             throw new ObjectDisposedException(nameof(UnlockedVault));
+        _store.RequireOwner();
+        if (!StringComparer.Ordinal.Equals(_authenticationFingerprint, _authentication.Fingerprint()))
+            throw new InvalidDataException("Authentication state changed.");
     }
 }

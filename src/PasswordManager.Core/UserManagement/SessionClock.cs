@@ -8,6 +8,7 @@ namespace PasswordManager.Core.UserManagement;
 /// </summary>
 internal interface ISessionClock
 {
+    DateTimeOffset UtcNow => DateTimeOffset.UtcNow;
     long GetTimestamp();
     TimeSpan GetElapsedTime(long sinceTimestamp);
 }

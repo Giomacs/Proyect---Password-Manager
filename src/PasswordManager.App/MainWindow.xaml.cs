@@ -46,7 +46,8 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
-        _session = new VaultSessionManager();
+        _session = VaultSessionManager.ForProfile(App.ProfileName);
+        if (App.ProfileName != "default") Title += " - " + App.ProfileName;
         _clipboard = new PasswordClipboardGuard();
         UndoSuppression.Install(this);
 
@@ -280,14 +281,34 @@ public partial class MainWindow : Window
 
     private void UpdateRetryDisplay()
     {
-        TimeSpan retry = _session.UnlockRetryAfter;
-        bool blocked = retry > TimeSpan.Zero;
         bool available = _session.VaultExists;
-        UnlockMasterBox.IsEnabled = available;
-        UnlockButton.IsEnabled = available && !blocked;
-        RetryText.Text = available && blocked
-            ? $"Try again in {Math.Ceiling(retry.TotalSeconds):0} second(s)."
-            : string.Empty;
+        if (!available)
+        {
+            UnlockMasterBox.IsEnabled = false;
+            UnlockButton.IsEnabled = false;
+            RetryText.Text = string.Empty;
+            return;
+        }
+        try
+        {
+            TimeSpan retry = _session.UnlockRetryAfter;
+            bool blocked = retry > TimeSpan.Zero;
+            UnlockMasterBox.IsEnabled = !blocked;
+            UnlockButton.IsEnabled = !blocked;
+            if (blocked) UnlockMasterBox.Clear();
+            RetryText.Text = blocked
+                ? retry.TotalDays >= 1
+                    ? $"Try again in {(long)retry.TotalDays} day(s), {retry.Hours:00}:{retry.Minutes:00}:{retry.Seconds:00}."
+                    : $"Try again in {Math.Ceiling(retry.TotalSeconds):0} second(s)."
+                : string.Empty;
+        }
+        catch (Exception ex) when (IsExpectedUiError(ex))
+        {
+            UnlockMasterBox.Clear();
+            UnlockMasterBox.IsEnabled = false;
+            UnlockButton.IsEnabled = false;
+            RetryText.Text = "Authentication state is unavailable or invalid. Access is disabled. Restore a matching trusted backup with the app closed.";
+        }
     }
 
     private void ShowCreateError(string message)
