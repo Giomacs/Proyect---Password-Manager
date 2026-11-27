@@ -46,7 +46,11 @@ internal sealed class AuthenticationStateStore
 
     internal static byte[] Binding(VaultFileDocument doc)
     {
-        byte[] bytes = StrictVaultJson.Serialize(new { doc.Kdf, doc.WrappedVaultKey });
+        // Preserve the exact old binding for vaults without an alternative password.
+        byte[] bytes = doc.Decoy is null
+            ? StrictVaultJson.Serialize(new { doc.Kdf, doc.WrappedVaultKey })
+            : StrictVaultJson.Serialize(new { doc.Kdf, doc.WrappedVaultKey,
+                Decoy = new { doc.Decoy.Kdf, doc.Decoy.WrappedVaultKey } });
         try { return SHA256.HashData(bytes); }
         finally { CryptographicOperations.ZeroMemory(bytes); }
     }

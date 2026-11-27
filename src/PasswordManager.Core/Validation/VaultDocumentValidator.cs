@@ -81,6 +81,20 @@ public static class VaultDocumentValidator
             }
         }
 
+        if (vault.Decoy is { } decoy)
+        {
+            // Exactly two independent compartments, never a recursive tree.
+            if (decoy.Decoy is not null || !Validate(decoy).IsValid ||
+                StringComparer.Ordinal.Equals(vault.Kdf?.Salt, decoy.Kdf?.Salt) ||
+                StringComparer.Ordinal.Equals(vault.WrappedVaultKey?.Ciphertext, decoy.WrappedVaultKey?.Ciphertext))
+                result.Add("decoy", "invalid_compartment");
+            if (vault.Records is not null && decoy.Records is not null)
+            {
+                var realIds = new HashSet<string?>(vault.Records.Select(record => record?.Id), StringComparer.Ordinal);
+                if (decoy.Records.Any(record => realIds.Contains(record?.Id)))
+                    result.Add("decoy", "duplicate_id");
+            }
+        }
         return result;
     }
 

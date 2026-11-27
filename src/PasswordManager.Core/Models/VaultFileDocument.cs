@@ -32,6 +32,10 @@ public sealed class VaultFileDocument
     [JsonRequired]
     [JsonPropertyName("records")]
     public List<VaultEncryptedRecord>? Records { get; set; }
+
+    [JsonPropertyName("decoy")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public VaultFileDocument? Decoy { get; set; }
 }
 
 public sealed class VaultKdfParameters

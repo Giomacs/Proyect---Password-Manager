@@ -215,6 +215,7 @@ public partial class MainWindow : Window
     {
         CreateMasterBox.Clear();
         ConfirmMasterBox.Clear();
+        ClearAlternativeFields();
         UnlockMasterBox.Clear();
         CreateErrorText.Visibility = Visibility.Collapsed;
         UnlockErrorText.Visibility = Visibility.Collapsed;
@@ -243,7 +244,19 @@ public partial class MainWindow : Window
                 ShowCreateError("Choose 12 to 1024 valid characters; a master password cannot be all whitespace.");
                 return;
             }
-            _session.CreateVault(master.Span);
+            if (CreateAlternative.IsExpanded)
+            {
+                using SensitiveCharBuffer alternative = PasswordInput.Take(CreateDuressBox);
+                using SensitiveCharBuffer confirmAlternative = PasswordInput.Take(ConfirmDuressBox);
+                if (!ValidAlternative(master.Span, alternative.Span, confirmAlternative.Span))
+                {
+                    ShowCreateError("Choose a different valid alternative password and confirm it.");
+                    return;
+                }
+                confirmAlternative.Dispose();
+                _session.CreateVault(master.Span, alternative.Span);
+            }
+            else _session.CreateVault(master.Span);
             master.Dispose();
             UpdateViewFromSession();
         }
@@ -251,6 +264,47 @@ public partial class MainWindow : Window
         {
             ShowCreateError("Could not create the vault. Check permissions and available disk space.");
         }
+        finally { CreateDuressBox.Clear(); ConfirmDuressBox.Clear(); }
+    }
+
+    private static bool ValidAlternative(ReadOnlySpan<char> master, ReadOnlySpan<char> alternative, ReadOnlySpan<char> confirmation)
+        => CredentialValidator.ValidateNewMasterPassword(alternative).IsValid &&
+            !master.SequenceEqual(alternative) && alternative.SequenceEqual(confirmation);
+
+    private void AlternativeFields_Collapsed(object sender, RoutedEventArgs e)
+    {
+        if (ReferenceEquals(sender, CreateAlternative)) { CreateDuressBox?.Clear(); ConfirmDuressBox?.Clear(); }
+        if (ReferenceEquals(sender, ExistingAlternative)) { ExistingDuressBox?.Clear(); ExistingConfirmDuressBox?.Clear(); }
+    }
+
+    private void ClearAlternativeFields()
+    {
+        CreateDuressBox.Clear(); ConfirmDuressBox.Clear();
+        ExistingDuressBox.Clear(); ExistingConfirmDuressBox.Clear();
+        CreateAlternative.IsExpanded = false; ExistingAlternative.IsExpanded = false;
+    }
+
+    private void ConfigureAlternative_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            using SensitiveCharBuffer master = PasswordInput.Take(UnlockMasterBox);
+            using SensitiveCharBuffer alternative = PasswordInput.Take(ExistingDuressBox);
+            using SensitiveCharBuffer confirmation = PasswordInput.Take(ExistingConfirmDuressBox);
+            if (!ValidAlternative(master.Span, alternative.Span, confirmation.Span))
+                throw new ArgumentException("Invalid alternative password.");
+            confirmation.Dispose();
+            _session.ConfigureAlternative(master.Span, alternative.Span);
+            master.Dispose(); alternative.Dispose();
+            UpdateViewFromSession();
+        }
+        catch (Exception ex) when (IsExpectedUiError(ex))
+        {
+            UnlockErrorText.Text = "Unable to configure the vault. Check the passwords, authentication delay and vault files.";
+            UnlockErrorText.Visibility = Visibility.Visible;
+            UpdateRetryDisplay();
+        }
+        finally { ExistingDuressBox.Clear(); ExistingConfirmDuressBox.Clear(); }
     }
 
     private void UnlockVault_Click(object sender, RoutedEventArgs e)
@@ -268,6 +322,7 @@ public partial class MainWindow : Window
             UnlockErrorText.Visibility = Visibility.Visible;
             UpdateRetryDisplay();
         }
+        finally { ExistingDuressBox.Clear(); ExistingConfirmDuressBox.Clear(); }
     }
 
     private void UnlockMasterBox_KeyDown(object sender, KeyEventArgs e)
@@ -286,6 +341,8 @@ public partial class MainWindow : Window
         {
             UnlockMasterBox.IsEnabled = false;
             UnlockButton.IsEnabled = false;
+            ExistingAlternative.IsEnabled = false;
+            ExistingDuressBox.Clear(); ExistingConfirmDuressBox.Clear();
             RetryText.Text = string.Empty;
             return;
         }
@@ -295,7 +352,8 @@ public partial class MainWindow : Window
             bool blocked = retry > TimeSpan.Zero;
             UnlockMasterBox.IsEnabled = !blocked;
             UnlockButton.IsEnabled = !blocked;
-            if (blocked) UnlockMasterBox.Clear();
+            ExistingAlternative.IsEnabled = !blocked;
+            if (blocked) { UnlockMasterBox.Clear(); ExistingDuressBox.Clear(); ExistingConfirmDuressBox.Clear(); }
             RetryText.Text = blocked
                 ? retry.TotalDays >= 1
                     ? $"Try again in {(long)retry.TotalDays} day(s), {retry.Hours:00}:{retry.Minutes:00}:{retry.Seconds:00}."
@@ -307,6 +365,8 @@ public partial class MainWindow : Window
             UnlockMasterBox.Clear();
             UnlockMasterBox.IsEnabled = false;
             UnlockButton.IsEnabled = false;
+            ExistingAlternative.IsEnabled = false;
+            ExistingDuressBox.Clear(); ExistingConfirmDuressBox.Clear();
             RetryText.Text = "Authentication state is unavailable or invalid. Access is disabled. Restore a matching trusted backup with the app closed.";
         }
     }

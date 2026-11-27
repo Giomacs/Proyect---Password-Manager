@@ -27,7 +27,7 @@ internal static class StrictVaultJson
         if (json.IsEmpty || json.Length > max) throw new InvalidDataException("Invalid vault data.");
         try
         {
-            if (typeof(T) == typeof(VaultFileDocument)) CheckArrayCount(json, "records"u8);
+            if (typeof(T) == typeof(VaultFileDocument)) CheckArrayCount(json, "records"u8, allowDecoy: true);
             if (typeof(T) == typeof(VaultIndexDocument)) CheckArrayCount(json, "entries"u8);
             T? result = JsonSerializer.Deserialize<T>(json, Options);
             return result ?? throw new InvalidDataException("Invalid vault data.");
@@ -39,18 +39,33 @@ internal static class StrictVaultJson
         }
     }
 
-    private static void CheckArrayCount(ReadOnlySpan<byte> json, ReadOnlySpan<byte> arrayName)
+    private static void CheckArrayCount(ReadOnlySpan<byte> json, ReadOnlySpan<byte> arrayName, bool allowDecoy = false)
     {
         var reader = new Utf8JsonReader(json, new JsonReaderOptions { MaxDepth = 16 });
-        if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+        if (!reader.Read()) throw new InvalidDataException("Invalid vault data.");
+        CheckObject(ref reader, arrayName, allowDecoy);
+        if (reader.Read()) throw new InvalidDataException("Invalid vault data.");
+    }
+
+    private static void CheckObject(ref Utf8JsonReader reader, ReadOnlySpan<byte> arrayName, bool allowDecoy)
+    {
+        if (reader.TokenType != JsonTokenType.StartObject)
             throw new InvalidDataException("Invalid vault data.");
-        bool found = false;
+        bool found = false, foundDecoy = false;
         while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
         {
             if (reader.TokenType != JsonTokenType.PropertyName)
                 throw new InvalidDataException("Invalid vault data.");
             bool matches = reader.ValueTextEquals(arrayName);
+            bool isDecoy = reader.ValueTextEquals("decoy"u8);
             if (!reader.Read()) throw new InvalidDataException("Invalid vault data.");
+            if (isDecoy)
+            {
+                if (!allowDecoy || foundDecoy) throw new InvalidDataException("Invalid vault data.");
+                foundDecoy = true;
+                CheckObject(ref reader, arrayName, allowDecoy: false);
+                continue;
+            }
             if (!matches) { reader.Skip(); continue; }
             if (found || reader.TokenType != JsonTokenType.StartArray)
                 throw new InvalidDataException("Invalid vault data.");
@@ -65,7 +80,7 @@ internal static class StrictVaultJson
             if (reader.TokenType != JsonTokenType.EndArray)
                 throw new InvalidDataException("Invalid vault data.");
         }
-        if (!found || reader.TokenType != JsonTokenType.EndObject || reader.Read())
+        if (!found || reader.TokenType != JsonTokenType.EndObject)
             throw new InvalidDataException("Invalid vault data.");
     }
 }

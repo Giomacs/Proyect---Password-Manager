@@ -57,14 +57,21 @@ public sealed class VaultRepository
     public UnlockedVault CreateNew(ReadOnlySpan<char> masterPassword)
         => CreateNewWithParameters(masterPassword, Argon2idKeyDerivation.CreateParameters());
 
+    public UnlockedVault CreateNew(ReadOnlySpan<char> masterPassword, ReadOnlySpan<char> alternativePassword)
+    {
+        DecoyVaultFactory.ValidatePasswords(masterPassword, alternativePassword);
+        return CreateNewWithParameters(masterPassword, Argon2idKeyDerivation.CreateParameters(), alternativePassword);
+    }
+
     // Internal test-only path permits the least expensive policy-approved KDF settings.
     internal UnlockedVault CreateNewWithParameters(
         string masterPassword, VaultKdfParameters parameters)
         => CreateNewWithParameters(masterPassword.AsSpan(), parameters);
 
     internal UnlockedVault CreateNewWithParameters(
-        ReadOnlySpan<char> masterPassword, VaultKdfParameters parameters)
+        ReadOnlySpan<char> masterPassword, VaultKdfParameters parameters, ReadOnlySpan<char> alternativePassword = default)
     {
+        if (!alternativePassword.IsEmpty) DecoyVaultFactory.ValidatePasswords(masterPassword, alternativePassword);
         if (!CredentialValidator.ValidateNewMasterPassword(masterPassword).IsValid)
             throw new ArgumentException("Invalid master password.", nameof(masterPassword));
 
@@ -90,6 +97,8 @@ public sealed class VaultRepository
                 Records = new List<VaultEncryptedRecord>()
             };
 
+            if (!alternativePassword.IsEmpty)
+                document.Decoy = DecoyVaultFactory.Create(alternativePassword, parameters);
             VaultFileStamp stamp = _store.Write(document, createOnly: true);
             _enrollmentSeen = true;
             _store.EnsureEnrollment();
@@ -120,9 +129,20 @@ public sealed class VaultRepository
         => Open(masterPassword, new StopwatchSessionClock());
 
     internal UnlockedVault Open(ReadOnlySpan<char> masterPassword, ISessionClock clock)
+        => OpenCore(masterPassword, clock, default);
+
+    internal UnlockedVault ConfigureAlternative(ReadOnlySpan<char> masterPassword, ReadOnlySpan<char> alternativePassword, ISessionClock clock)
+    {
+        DecoyVaultFactory.ValidatePasswords(masterPassword, alternativePassword);
+        return OpenCore(masterPassword, clock, alternativePassword);
+    }
+
+    private UnlockedVault OpenCore(ReadOnlySpan<char> masterPassword, ISessionClock clock, ReadOnlySpan<char> newAlternative)
     {
         FileStream? heldLock = null;
         byte[] vaultKey = Array.Empty<byte>();
+        bool decoy = false;
+        VaultFileDocument? configure = null;
         try
         {
             // Serialize admission, charging, KDF and reset across processes.
@@ -157,10 +177,19 @@ public sealed class VaultRepository
                 if (!CredentialValidator.ValidateMasterPassword(masterPassword).IsValid)
                     throw new CryptographicException("Unable to unlock the vault.");
                 VaultFileDocument document = snapshot.Document;
-                vaultKey = VaultKeyManager.UnwrapVaultKey(masterPassword, document.Kdf!, document.WrappedVaultKey);
-                VaultIndexDocument index = UnlockedVault.DecryptIndex(vaultKey, document.Index);
-                UnlockedVault.VerifyIndex(index, document.Records!);
+                vaultKey = AuthenticateCompartment(masterPassword, document, out decoy);
+                VaultFileDocument selected = decoy ? document.Decoy! : document;
+                VaultIndexDocument index = UnlockedVault.DecryptIndex(vaultKey, selected.Index);
+                UnlockedVault.VerifyIndex(index, selected.Records!);
                 stamp = snapshot.Stamp;
+                if (!newAlternative.IsEmpty)
+                {
+                    // Only the primary master password can enroll an alternative, once.
+                    if (decoy || document.Decoy is not null)
+                        throw new CryptographicException("Unable to configure the vault.");
+                    document.Decoy = DecoyVaultFactory.Create(newAlternative, document.Kdf!);
+                    configure = document;
+                }
             }
             catch (CryptographicException)
             {
@@ -172,8 +201,15 @@ public sealed class VaultRepository
             }
             // Reset only after authenticated decryption, index and file validation.
             using (var verified = _store.ReadSnapshot(stamp)) { }
+            if (configure is not null)
+            {
+                // The old binding cannot authorize the newly configured container.
+                // Interrupted enrollment fails closed; restore the matching backup.
+                stamp = _store.Write(configure, createOnly: false, expected: stamp);
+                binding = AuthenticationStateStore.Binding(configure);
+            }
             string authFingerprint = _authentication.Write(AuthenticationState.Empty, binding);
-            var opened = new UnlockedVault(_store, heldLock, vaultKey, stamp, _authentication, authFingerprint);
+            var opened = new UnlockedVault(_store, heldLock, vaultKey, stamp, _authentication, authFingerprint, decoy);
             heldLock = null;
             vaultKey = Array.Empty<byte>();
             return opened;
@@ -183,5 +219,35 @@ public sealed class VaultRepository
             heldLock?.Dispose();
             CryptographicOperations.ZeroMemory(vaultKey);
         }
+    }
+
+    private static byte[] AuthenticateCompartment(ReadOnlySpan<char> password, VaultFileDocument document, out bool decoy)
+    {
+        decoy = false;
+        byte[]? real = null, alternative = null;
+        try
+        {
+            real = TryUnwrap(password, document);
+            // Always evaluate both key wraps when an alternative is configured.
+            if (document.Decoy is { } other) alternative = TryUnwrap(password, other);
+            if ((real is null) == (alternative is null))
+                throw new CryptographicException("Unable to unlock the vault.");
+            if (real is not null) { byte[] selected = real; real = null; return selected; }
+            decoy = true;
+            byte[] selectedAlternative = alternative!;
+            alternative = null;
+            return selectedAlternative;
+        }
+        finally
+        {
+            if (real is not null) CryptographicOperations.ZeroMemory(real);
+            if (alternative is not null) CryptographicOperations.ZeroMemory(alternative);
+        }
+    }
+
+    private static byte[]? TryUnwrap(ReadOnlySpan<char> password, VaultFileDocument document)
+    {
+        try { return VaultKeyManager.UnwrapVaultKey(password, document.Kdf!, document.WrappedVaultKey); }
+        catch (CryptographicException) { return null; }
     }
 }

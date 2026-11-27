@@ -164,6 +164,24 @@ public sealed class VaultSessionManager : IDisposable
         }
     }
 
+    public void CreateVault(ReadOnlySpan<char> masterPassword, ReadOnlySpan<char> alternativePassword)
+    {
+        lock (_gate)
+        {
+            RequireLocked();
+            Activate(_repository.CreateNew(masterPassword, alternativePassword));
+        }
+    }
+
+    public void ConfigureAlternative(ReadOnlySpan<char> masterPassword, ReadOnlySpan<char> alternativePassword)
+    {
+        lock (_gate)
+        {
+            RequireLocked();
+            Activate(_repository.ConfigureAlternative(masterPassword, alternativePassword, _clock));
+        }
+    }
+
     /// <summary>
     /// Unlocks only after successful authenticated unwrap + index validation.
     /// Incorrect master passwords throw CryptographicException and remain locked.

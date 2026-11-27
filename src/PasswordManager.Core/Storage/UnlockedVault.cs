@@ -19,11 +19,13 @@ public sealed class UnlockedVault : IDisposable
     private VaultFileStamp _stamp;
     private readonly AuthenticationStateStore _authentication;
     private readonly string _authenticationFingerprint;
+    private readonly bool _decoy;
     private bool _disposed;
 
     internal UnlockedVault(VaultFileStore store, FileStream heldLock,
-        byte[] vaultKey, VaultFileStamp stamp, AuthenticationStateStore authentication, string authenticationFingerprint)
+        byte[] vaultKey, VaultFileStamp stamp, AuthenticationStateStore authentication, string authenticationFingerprint, bool decoy = false)
     {
+        _decoy = decoy;
         _store = store;
         _heldLock = heldLock;
         _authentication = authentication;
@@ -50,7 +52,7 @@ public sealed class UnlockedVault : IDisposable
         {
             EnsureOpen();
             using var snapshot = _store.ReadSnapshot(_stamp);
-            VaultFileDocument document = snapshot.Document;
+            VaultFileDocument document = SelectCompartment(snapshot.Document);
             VaultIndexDocument index = ReadVerifiedIndex(document);
             var result = new List<VaultEntrySummary>(index.Entries!.Count);
             foreach (VaultIndexEntry entry in index.Entries)
@@ -158,7 +160,7 @@ public sealed class UnlockedVault : IDisposable
         {
             EnsureOpen();
             using var snapshot = _store.ReadSnapshot(_stamp);
-            VaultFileDocument document = snapshot.Document;
+            VaultFileDocument document = SelectCompartment(snapshot.Document);
             VaultIndexDocument index = ReadVerifiedIndex(document);
             ValidateInput(input, password);
             if (document.Records!.Count >= ValidationLimits.VaultMaxRecords)
@@ -169,7 +171,7 @@ public sealed class UnlockedVault : IDisposable
             document.Records.Add(encrypted);
             index.Entries!.Add(ToIndexEntry(encrypted, input));
             snapshot.Dispose(); // Replacement requires releasing the read handle.
-            Commit(document, index);
+            Commit(snapshot.Document, document, index);
             return id;
         }
     }
@@ -185,7 +187,7 @@ public sealed class UnlockedVault : IDisposable
             EnsureOpen();
             CredentialValidator.RequireRecordId(id);
             using var snapshot = _store.ReadSnapshot(_stamp);
-            VaultFileDocument document = snapshot.Document;
+            VaultFileDocument document = SelectCompartment(snapshot.Document);
             VaultIndexDocument index = ReadVerifiedIndex(document);
             if (keepExistingPassword && !password.IsEmpty)
                 throw new ArgumentException("Conflicting password update.");
@@ -209,7 +211,7 @@ public sealed class UnlockedVault : IDisposable
             document.Records[position] = encrypted;
             index.Entries[idx] = ToIndexEntry(encrypted, input);
             snapshot.Dispose(); // Replacement requires releasing the read handle.
-            Commit(document, index);
+            Commit(snapshot.Document, document, index);
             return true;
         }
     }
@@ -221,7 +223,7 @@ public sealed class UnlockedVault : IDisposable
             EnsureOpen();
             CredentialValidator.RequireRecordId(id);
             using var snapshot = _store.ReadSnapshot(_stamp);
-            VaultFileDocument document = snapshot.Document;
+            VaultFileDocument document = SelectCompartment(snapshot.Document);
             VaultIndexDocument index = ReadVerifiedIndex(document);
             int recordPos = document.Records!.FindIndex(record => RecordIdIs(record, id));
             if (recordPos < 0) return false;
@@ -231,7 +233,7 @@ public sealed class UnlockedVault : IDisposable
             document.Records.RemoveAt(recordPos);
             index.Entries.RemoveAt(indexPos);
             snapshot.Dispose(); // Replacement requires releasing the read handle.
-            Commit(document, index);
+            Commit(snapshot.Document, document, index);
             return true;
         }
     }
@@ -247,7 +249,7 @@ public sealed class UnlockedVault : IDisposable
             EnsureOpen();
             CredentialValidator.RequireRecordId(id);
             using var snapshot = _store.ReadSnapshot(_stamp);
-            VaultFileDocument document = snapshot.Document;
+            VaultFileDocument document = SelectCompartment(snapshot.Document);
             VaultIndexDocument index = ReadVerifiedIndex(document);
             VaultEncryptedRecord? record = document.Records!.Find(r => RecordIdIs(r, id));
             VaultIndexEntry? expected = index.Entries!.Find(e => IndexIdIs(e, id));
@@ -279,7 +281,7 @@ public sealed class UnlockedVault : IDisposable
             EnsureOpen();
             CredentialValidator.RequireRecordId(id);
             using var snapshot = _store.ReadSnapshot(_stamp);
-            VaultFileDocument document = snapshot.Document;
+            VaultFileDocument document = SelectCompartment(snapshot.Document);
             VaultIndexDocument index = ReadVerifiedIndex(document);
             VaultEncryptedRecord record = document.Records!.Find(r => RecordIdIs(r, id))
                 ?? throw new KeyNotFoundException("Credential entry not found.");
@@ -305,7 +307,7 @@ public sealed class UnlockedVault : IDisposable
             EnsureOpen();
             CredentialValidator.RequireRecordId(id);
             using var snapshot = _store.ReadSnapshot(_stamp);
-            VaultFileDocument document = snapshot.Document;
+            VaultFileDocument document = SelectCompartment(snapshot.Document);
             VaultIndexDocument index = ReadVerifiedIndex(document);
             VaultEncryptedRecord record = document.Records!.Find(r => RecordIdIs(r, id))
                 ?? throw new KeyNotFoundException("Credential entry not found.");
@@ -348,12 +350,15 @@ public sealed class UnlockedVault : IDisposable
     // Kept for callers of the earlier API; writes now commit before returning.
     public void Save() => VerifyCurrentFile();
 
-    private void Commit(VaultFileDocument document, VaultIndexDocument index)
+    private VaultFileDocument SelectCompartment(VaultFileDocument container)
+        => _decoy ? container.Decoy ?? throw new InvalidDataException("Invalid vault data.") : container;
+
+    private void Commit(VaultFileDocument container, VaultFileDocument document, VaultIndexDocument index)
     {
         VerifyIndex(index, document.Records!);
         using (var key = _vaultKey.Borrow())
             document.Index = EncryptIndex(key.Span, index);
-        _stamp = _store.Write(document, createOnly: false, expected: _stamp);
+        _stamp = _store.Write(container, createOnly: false, expected: _stamp);
     }
 
     public void Dispose()
