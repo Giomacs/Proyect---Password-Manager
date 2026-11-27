@@ -153,7 +153,8 @@ public static class VaultAesGcm
         try
         {
             byte[] decoded = Convert.FromBase64String(encoded);
-            if (decoded.Length > 0 && decoded.Length <= maxBytes)
+            if (decoded.Length > 0 && decoded.Length <= maxBytes &&
+                StringComparer.Ordinal.Equals(encoded, Convert.ToBase64String(decoded)))
                 return decoded;
 
             CryptographicOperations.ZeroMemory(decoded);

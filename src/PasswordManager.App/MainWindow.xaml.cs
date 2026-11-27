@@ -237,9 +237,9 @@ public partial class MainWindow : Window
                 return;
             }
             confirmation.Dispose();
-            if (!CredentialValidator.ValidateMasterPassword(master.Span).IsValid)
+            if (!CredentialValidator.ValidateNewMasterPassword(master.Span).IsValid)
             {
-                ShowCreateError("Choose a master password between 12 and 1024 valid characters.");
+                ShowCreateError("Choose 12 to 1024 valid characters; a master password cannot be all whitespace.");
                 return;
             }
             _session.CreateVault(master.Span);
@@ -410,6 +410,13 @@ public partial class MainWindow : Window
     private void ApplySearchFilter()
     {
         string query = SearchBox.Text;
+        if (!CredentialValidator.ValidateSearch(query).IsValid)
+        {
+            EntryList.ItemsSource = Array.Empty<VaultEntrySummary>();
+            UpdateSelectionButtons();
+            SetVaultStatus("Invalid search text. Remove unsupported characters.", isError: true);
+            return;
+        }
         IReadOnlyList<VaultEntrySummary> visible = string.IsNullOrWhiteSpace(query)
             ? _entries
             : _entries.Where(item =>

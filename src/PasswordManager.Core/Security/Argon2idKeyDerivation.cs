@@ -107,7 +107,8 @@ public static class Argon2idKeyDerivation
         {
             return Convert.TryFromBase64String(encoded, decoded, out int written) &&
                    written >= ValidationLimits.SaltMinBytes &&
-                   written <= ValidationLimits.SaltMaxBytes;
+                   written <= ValidationLimits.SaltMaxBytes &&
+                   StringComparer.Ordinal.Equals(encoded, Convert.ToBase64String(decoded[..written]));
         }
         finally
         {

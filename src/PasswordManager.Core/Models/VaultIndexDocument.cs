@@ -8,26 +8,32 @@ namespace PasswordManager.Core.Models;
 /// </summary>
 public sealed class VaultIndexDocument
 {
+    [JsonRequired]
     [JsonPropertyName("formatVersion")]
     public int FormatVersion { get; set; } = 1;
 
+    [JsonRequired]
     [JsonPropertyName("entries")]
     public List<VaultIndexEntry>? Entries { get; set; } = new();
 }
 
 public sealed class VaultIndexEntry
 {
+    [JsonRequired]
     [JsonPropertyName("id")]
     public string? Id { get; set; }
 
+    [JsonRequired]
     [JsonPropertyName("title")]
     public string? Title { get; set; }
 
+    [JsonRequired]
     [JsonPropertyName("username")]
     public string? Username { get; set; }
 
     // SHA-256 over canonical ID + nonce + ciphertext + tag.
     // This hash is stored inside the authenticated ENCRYPTED index.
+    [JsonRequired]
     [JsonPropertyName("ciphertextSha256")]
     public string? CiphertextSha256 { get; set; }
 }

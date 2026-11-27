@@ -6,6 +6,7 @@ public static class ValidationLimits
     public const int MasterPasswordMinChars = 12;
     public const int MasterPasswordMaxChars = 1024;
 
+    public const int SearchMaxChars = 256;
     public const int TitleMaxChars = 128;
     public const int UsernameMaxChars = 256;
     public const int CredentialPasswordMaxChars = 4096;

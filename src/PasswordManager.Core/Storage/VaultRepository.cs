@@ -50,7 +50,7 @@ public sealed class VaultRepository
     internal UnlockedVault CreateNewWithParameters(
         ReadOnlySpan<char> masterPassword, VaultKdfParameters parameters)
     {
-        if (!CredentialValidator.ValidateMasterPassword(masterPassword).IsValid)
+        if (!CredentialValidator.ValidateNewMasterPassword(masterPassword).IsValid)
             throw new ArgumentException("Invalid master password.", nameof(masterPassword));
 
         FileStream? heldLock = null;

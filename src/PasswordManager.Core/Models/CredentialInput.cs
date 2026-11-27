@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace PasswordManager.Core.Models;
 
 /// <summary>
@@ -6,10 +8,15 @@ namespace PasswordManager.Core.Models;
 /// </summary>
 public sealed class CredentialInput
 {
+    [JsonRequired]
     public string? Title { get; init; }
+    [JsonRequired]
     public string? Username { get; init; }
+    [JsonRequired]
     public string? Password { get; init; }
+    [JsonRequired]
     public string? Url { get; init; }
+    [JsonRequired]
     public string? Notes { get; init; }
 
     // Do not allow a debugger/log interpolation to print credential properties.

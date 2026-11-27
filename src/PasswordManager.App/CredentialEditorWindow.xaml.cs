@@ -62,7 +62,16 @@ public partial class CredentialEditorWindow : Window
             ValidationResult validation = CredentialValidator.Validate(input, secret.Span, keep);
             if (!validation.IsValid)
             {
-                EditorErrorText.Text = "Check the required fields. Re-enter the password if you want to change it.";
+                // Only fixed field names and messages, never rejected input.
+                EditorErrorText.Text = string.Join("\n", validation.Issues.Select(issue => issue.Field switch
+                {
+                    "title" => "Title: enter 1 to 128 valid characters.",
+                    "username" => "Username: enter up to 256 valid characters.",
+                    "url" => "Website: use an HTTP(S) URL or a domain, without embedded credentials.",
+                    "notes" => "Notes: enter up to 16384 valid characters.",
+                    "password" => "Password: re-enter a valid password if replacing it (1 to 4096 characters).",
+                    _ => "Invalid credential input."
+                }).Distinct());
                 EditorErrorText.Visibility = Visibility.Visible;
                 return;
             }

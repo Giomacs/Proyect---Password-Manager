@@ -1,5 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using PasswordManager.Core.Models;
+using PasswordManager.Core.Validation;
 
 namespace PasswordManager.Core.Storage;
 
@@ -19,15 +21,51 @@ internal static class StrictVaultJson
 
     public static T Deserialize<T>(ReadOnlySpan<byte> json) where T : class
     {
+        long max = typeof(T) == typeof(VaultIndexDocument) ? ValidationLimits.IndexCiphertextMaxBytes :
+            typeof(T) == typeof(CredentialInput) ? ValidationLimits.RecordCiphertextMaxBytes :
+            ValidationLimits.VaultFileMaxBytes;
+        if (json.IsEmpty || json.Length > max) throw new InvalidDataException("Invalid vault data.");
         try
         {
-            // Parsing only a bounded buffer is mandatory; callers cap sizes first.
+            if (typeof(T) == typeof(VaultFileDocument)) CheckArrayCount(json, "records"u8);
+            if (typeof(T) == typeof(VaultIndexDocument)) CheckArrayCount(json, "entries"u8);
             T? result = JsonSerializer.Deserialize<T>(json, Options);
             return result ?? throw new InvalidDataException("Invalid vault data.");
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException)
         {
+            // Do not expose offending property names, JSON fragments or values.
             throw new InvalidDataException("Invalid vault data.");
         }
+    }
+
+    private static void CheckArrayCount(ReadOnlySpan<byte> json, ReadOnlySpan<byte> arrayName)
+    {
+        var reader = new Utf8JsonReader(json, new JsonReaderOptions { MaxDepth = 16 });
+        if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+            throw new InvalidDataException("Invalid vault data.");
+        bool found = false;
+        while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+        {
+            if (reader.TokenType != JsonTokenType.PropertyName)
+                throw new InvalidDataException("Invalid vault data.");
+            bool matches = reader.ValueTextEquals(arrayName);
+            if (!reader.Read()) throw new InvalidDataException("Invalid vault data.");
+            if (!matches) { reader.Skip(); continue; }
+            if (found || reader.TokenType != JsonTokenType.StartArray)
+                throw new InvalidDataException("Invalid vault data.");
+            found = true;
+            int count = 0;
+            while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+            {
+                if (++count > ValidationLimits.VaultMaxRecords || reader.TokenType != JsonTokenType.StartObject)
+                    throw new InvalidDataException("Invalid vault data.");
+                reader.Skip();
+            }
+            if (reader.TokenType != JsonTokenType.EndArray)
+                throw new InvalidDataException("Invalid vault data.");
+        }
+        if (!found || reader.TokenType != JsonTokenType.EndObject || reader.Read())
+            throw new InvalidDataException("Invalid vault data.");
     }
 }

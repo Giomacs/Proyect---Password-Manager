@@ -72,85 +72,76 @@ public sealed class UnlockedVault : IDisposable
 
     private static (string? Url, string? Notes) ReadDisplayFields(
         ReadOnlySpan<byte> json, VaultIndexEntry expected)
+        => ParseRecord(json, expected, retainSecret: false, out _);
+
+    // Strict record schema, including the password token. No password string
+    // is created. Only the copy/edit path receives ownership of a buffer.
+    private static (string? Url, string? Notes) ParseRecord(ReadOnlySpan<byte> json,
+        VaultIndexEntry expected, bool retainSecret, out SensitiveCharBuffer? password)
     {
+        password = null;
+        SensitiveCharBuffer? secret = null;
         try
         {
-            // Parse directly from the decrypted byte buffer. In particular,
-            // do not materialize the Password JSON value as a C# string.
-            var reader = new Utf8JsonReader(json, new JsonReaderOptions
-            {
-                MaxDepth = 16,
-                CommentHandling = JsonCommentHandling.Disallow,
-                AllowTrailingCommas = false
-            });
+            if (json.IsEmpty || json.Length > ValidationLimits.RecordCiphertextMaxBytes)
+                throw new InvalidDataException("Invalid credential record.");
+            var reader = new Utf8JsonReader(json, new JsonReaderOptions { MaxDepth = 16 });
             if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
                 throw new InvalidDataException("Invalid credential record.");
 
             var seen = new HashSet<string>(StringComparer.Ordinal);
-            string? title = null;
-            string? username = null;
-            string? url = null;
-            string? notes = null;
-            bool hasPassword = false;
-            bool closed = false;
-
-            while (reader.Read())
+            string? title = null, username = null, url = null, notes = null;
+            while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
             {
-                if (reader.TokenType == JsonTokenType.EndObject)
-                {
-                    closed = true;
-                    break;
-                }
-                if (reader.TokenType != JsonTokenType.PropertyName)
+                if (reader.TokenType != JsonTokenType.PropertyName || reader.ValueSpan.Length > 48)
                     throw new InvalidDataException("Invalid credential record.");
-                string propertyName = reader.GetString()
-                    ?? throw new InvalidDataException("Invalid credential record.");
+                string propertyName = reader.GetString() ?? throw new InvalidDataException("Invalid credential record.");
                 if (!seen.Add(propertyName) || !reader.Read())
                     throw new InvalidDataException("Invalid credential record.");
-
                 switch (propertyName)
                 {
-                    case "Title": title = ReadOptionalText(ref reader); break;
-                    case "Username": username = ReadOptionalText(ref reader); break;
+                    case "Title": title = ReadOptionalText(ref reader, ValidationLimits.TitleMaxChars); break;
+                    case "Username": username = ReadOptionalText(ref reader, ValidationLimits.UsernameMaxChars); break;
+                    case "Url": url = ReadOptionalText(ref reader, ValidationLimits.UrlMaxChars); break;
+                    case "Notes": notes = ReadOptionalText(ref reader, ValidationLimits.NotesMaxChars); break;
                     case "Password":
-                        if (reader.TokenType != JsonTokenType.String)
+                        if (reader.TokenType != JsonTokenType.String || reader.ValueSpan.IsEmpty ||
+                            reader.ValueSpan.Length > 6 * ValidationLimits.CredentialPasswordMaxChars)
                             throw new InvalidDataException("Invalid credential record.");
-                        hasPassword = true; // No call to GetString() for passwords.
+                        secret = new SensitiveCharBuffer(reader.ValueSpan.Length);
+                        secret.SetLength(reader.CopyString(secret.Span));
                         break;
-                    case "Url": url = ReadOptionalText(ref reader); break;
-                    case "Notes": notes = ReadOptionalText(ref reader); break;
                     default: throw new InvalidDataException("Invalid credential record.");
                 }
             }
-
-            if (!closed || reader.Read() || !hasPassword ||
+            if (reader.TokenType != JsonTokenType.EndObject || reader.Read() || seen.Count != 5 || secret is null ||
                 !StringComparer.Ordinal.Equals(title, expected.Title) ||
                 !StringComparer.Ordinal.Equals(username ?? string.Empty, expected.Username) ||
-                !CredentialValidator.Validate(new CredentialInput
+                !CredentialValidator.ValidateStored(new CredentialInput
                 {
-                    Title = title,
-                    Username = username,
-                    Password = "x", // Only validate non-password display fields here.
-                    Url = url,
-                    Notes = notes
-                }).IsValid)
+                    Title = title, Username = username, Url = url, Notes = notes
+                }, secret.Span).IsValid)
                 throw new InvalidDataException("Invalid credential record.");
 
+            if (retainSecret) { password = secret; secret = null; }
             return (url, notes);
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or ArgumentException or InvalidOperationException)
         {
             throw new InvalidDataException("Invalid credential record.");
         }
+        finally { secret?.Dispose(); }
     }
 
-    private static string? ReadOptionalText(ref Utf8JsonReader reader)
-        => reader.TokenType switch
-        {
-            JsonTokenType.String => reader.GetString(),
-            JsonTokenType.Null => null,
-            _ => throw new InvalidDataException("Invalid credential record.")
-        };
+    private static string? ReadOptionalText(ref Utf8JsonReader reader, int maxChars)
+    {
+        if (reader.TokenType == JsonTokenType.Null) return null;
+        if (reader.TokenType != JsonTokenType.String || reader.ValueSpan.Length > 6 * maxChars)
+            throw new InvalidDataException("Invalid credential record.");
+        string? value = reader.GetString();
+        if (value is null || value.Length > maxChars) throw new InvalidDataException("Invalid credential record.");
+        return value;
+    }
 
     internal Guid AddCredential(CredentialInput input)
         => AddCredential(input, input.Password.AsSpan());
@@ -186,6 +177,7 @@ public sealed class UnlockedVault : IDisposable
         lock (_gate)
         {
             EnsureOpen();
+            CredentialValidator.RequireRecordId(id);
             using var snapshot = _store.ReadSnapshot(_stamp);
             VaultFileDocument document = snapshot.Document;
             VaultIndexDocument index = ReadVerifiedIndex(document);
@@ -221,6 +213,7 @@ public sealed class UnlockedVault : IDisposable
         lock (_gate)
         {
             EnsureOpen();
+            CredentialValidator.RequireRecordId(id);
             using var snapshot = _store.ReadSnapshot(_stamp);
             VaultFileDocument document = snapshot.Document;
             VaultIndexDocument index = ReadVerifiedIndex(document);
@@ -246,6 +239,7 @@ public sealed class UnlockedVault : IDisposable
         lock (_gate)
         {
             EnsureOpen();
+            CredentialValidator.RequireRecordId(id);
             using var snapshot = _store.ReadSnapshot(_stamp);
             VaultFileDocument document = snapshot.Document;
             VaultIndexDocument index = ReadVerifiedIndex(document);
@@ -258,7 +252,7 @@ public sealed class UnlockedVault : IDisposable
             try
             {
                 CredentialInput input = StrictVaultJson.Deserialize<CredentialInput>(plaintext);
-                if (!CredentialValidator.Validate(input).IsValid ||
+                if (!CredentialValidator.ValidateStored(input, input.Password.AsSpan()).IsValid ||
                     !StringComparer.Ordinal.Equals(input.Title, expected.Title) ||
                     !StringComparer.Ordinal.Equals(input.Username ?? string.Empty, expected.Username))
                     throw new InvalidDataException("Vault record data is inconsistent.");
@@ -277,6 +271,7 @@ public sealed class UnlockedVault : IDisposable
         lock (_gate)
         {
             EnsureOpen();
+            CredentialValidator.RequireRecordId(id);
             using var snapshot = _store.ReadSnapshot(_stamp);
             VaultFileDocument document = snapshot.Document;
             VaultIndexDocument index = ReadVerifiedIndex(document);
@@ -302,6 +297,7 @@ public sealed class UnlockedVault : IDisposable
         lock (_gate)
         {
             EnsureOpen();
+            CredentialValidator.RequireRecordId(id);
             using var snapshot = _store.ReadSnapshot(_stamp);
             VaultFileDocument document = snapshot.Document;
             VaultIndexDocument index = ReadVerifiedIndex(document);
@@ -335,36 +331,12 @@ public sealed class UnlockedVault : IDisposable
     private SensitiveCharBuffer ReadSecret(VaultEncryptedRecord record, VaultIndexEntry expected)
     {
         byte[] plaintext = DecryptRecord(record);
-        SensitiveCharBuffer? secret = null;
         try
         {
-            (string? url, string? notes) = ReadDisplayFields(plaintext, expected);
-            var reader = new Utf8JsonReader(plaintext, new JsonReaderOptions { MaxDepth = 16 });
-            while (reader.Read())
-            {
-                if (reader.TokenType != JsonTokenType.PropertyName || !reader.ValueTextEquals("Password"u8))
-                    continue;
-                if (!reader.Read() || reader.TokenType != JsonTokenType.String)
-                    throw new InvalidDataException("Invalid credential record.");
-                // Raw token bytes bound the unescaped UTF-16 character count.
-                secret = new SensitiveCharBuffer(reader.ValueSpan.Length);
-                secret.SetLength(reader.CopyString(secret.Span));
-                if (!CredentialValidator.Validate(new CredentialInput { Title = expected.Title,
-                    Username = expected.Username, Url = url, Notes = notes }, secret.Span).IsValid)
-                    throw new InvalidDataException("Invalid credential record.");
-                SensitiveCharBuffer result = secret;
-                secret = null;
-                return result;
-            }
-            throw new InvalidDataException("Invalid credential record.");
+            _ = ParseRecord(plaintext, expected, retainSecret: true, out SensitiveCharBuffer? secret);
+            return secret ?? throw new InvalidDataException("Invalid credential record.");
         }
-        catch (Exception ex) when (ex is JsonException or ArgumentException or InvalidOperationException)
-        { throw new InvalidDataException("Invalid credential record."); }
-        finally
-        {
-            secret?.Dispose();
-            CryptographicOperations.ZeroMemory(plaintext);
-        }
+        finally { CryptographicOperations.ZeroMemory(plaintext); }
     }
 
     // Kept for callers of the earlier API; writes now commit before returning.
@@ -434,12 +406,11 @@ public sealed class UnlockedVault : IDisposable
                 throw new InvalidDataException("Vault index is inconsistent.");
 
             if (entry.Title is null || entry.Username is null ||
-                !CredentialValidator.Validate(new CredentialInput
+                !CredentialValidator.ValidateStored(new CredentialInput
                 {
                     Title = entry.Title,
-                    Username = entry.Username,
-                    Password = "x"
-                }).IsValid)
+                    Username = entry.Username
+                }, "x".AsSpan()).IsValid)
                 throw new InvalidDataException("Invalid vault index entry.");
 
             string expected = RecordIntegrity.Fingerprint(record);

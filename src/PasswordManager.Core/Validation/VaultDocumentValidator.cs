@@ -5,7 +5,7 @@ namespace PasswordManager.Core.Validation;
 /// <summary>
 /// Structural validation of an UNTRUSTED vault document. This is not
 /// authentication: AES-GCM tags and the authenticated index must also be
-/// verified before the vault is unlocked (implemented in later stages).
+/// verified before the vault is unlocked.
 /// </summary>
 public static class VaultDocumentValidator
 {
@@ -73,6 +73,8 @@ public static class VaultDocumentValidator
                     result.Add("records.id", "invalid_id");
                 else if (!ids.Add(id))
                     result.Add("records.id", "duplicate_id");
+                else if (!StringComparer.Ordinal.Equals(record.Id, id.ToString("D")))
+                    result.Add("records.id", "invalid_id");
 
                 CheckBlob(result, "records", record,
                     1, ValidationLimits.RecordCiphertextMaxBytes);
@@ -119,7 +121,8 @@ public static class VaultDocumentValidator
         try
         {
             byte[] decoded = Convert.FromBase64String(encoded);
-            if (decoded.Length < minDecodedBytes || decoded.Length > maxDecodedBytes)
+            if (decoded.Length < minDecodedBytes || decoded.Length > maxDecodedBytes ||
+                !StringComparer.Ordinal.Equals(encoded, Convert.ToBase64String(decoded)))
                 result.Add(field, "invalid_encoding_or_length");
         }
         catch (FormatException)
