@@ -591,8 +591,7 @@ public sealed class VaultSessionManager : IDisposable
 
     private void EnsureNotDisposed()
     {
-        if (_disposed)
-            throw new ObjectDisposedException(nameof(VaultSessionManager));
+        ObjectDisposedException.ThrowIf(_disposed, this);
     }
 
     private static void ValidateTimeout(TimeSpan timeout)

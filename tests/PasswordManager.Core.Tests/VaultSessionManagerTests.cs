@@ -372,7 +372,7 @@ public sealed class VaultSessionManagerTests
             => TimeSpan.FromTicks(_ticks - sinceTimestamp);
         public void Advance(TimeSpan duration)
         {
-            if (duration < TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(duration));
+            ArgumentOutOfRangeException.ThrowIfLessThan(duration, TimeSpan.Zero);
             _ticks = checked(_ticks + duration.Ticks);
         }
     }

@@ -4,7 +4,7 @@ using System.Security.Cryptography;
 namespace PasswordManager.Core.Security;
 
 /// <summary>DPAPI current-user protection. No machine-wide or plaintext fallback.</summary>
-internal static class UserDataProtection
+internal static partial class UserDataProtection
 {
     internal static byte[] Protect(byte[] data, byte[] entropy) => Transform(data, entropy, true);
     internal static byte[] Unprotect(byte[] data, byte[] entropy) => Transform(data, entropy, false);
@@ -45,14 +45,14 @@ internal static class UserDataProtection
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Blob { internal int Size; internal IntPtr Data; }
-    [DllImport("crypt32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    [LibraryImport("crypt32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool CryptProtectData(ref Blob input, string? description, ref Blob entropy,
+    private static partial bool CryptProtectData(ref Blob input, string? description, ref Blob entropy,
         IntPtr reserved, IntPtr prompt, uint flags, out Blob output);
-    [DllImport("crypt32.dll", ExactSpelling = true, SetLastError = true)]
+    [LibraryImport("crypt32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool CryptUnprotectData(ref Blob input, IntPtr description, ref Blob entropy,
+    private static partial bool CryptUnprotectData(ref Blob input, IntPtr description, ref Blob entropy,
         IntPtr reserved, IntPtr prompt, uint flags, out Blob output);
-    [DllImport("kernel32.dll")]
-    private static extern IntPtr LocalFree(IntPtr memory);
+    [LibraryImport("kernel32.dll")]
+    private static partial IntPtr LocalFree(IntPtr memory);
 }

@@ -7,11 +7,15 @@ namespace PasswordManager.Core.Tests;
 
 public sealed class ProfileDiscoveryTests
 {
+    private static readonly string[] DefaultProfiles = ["default"];
+    private static readonly string[] SortedProfiles = ["default", "alice", "zeta"];
+    private static readonly string[] ValidProfiles = ["default", "ok"];
+
     [Fact]
     public void MissingRootListsDefaultWithoutCreatingAnything()
     {
         using var root = new TestDirectory();
-        Assert.Equal(new[] { "default" }, LocalProfile.Discover(root.Path));
+        Assert.Equal(DefaultProfiles, LocalProfile.Discover(root.Path));
         Assert.False(Directory.Exists(root.Path));
     }
 
@@ -21,7 +25,7 @@ public sealed class ProfileDiscoveryTests
         using var root = new TestDirectory();
         Directory.CreateDirectory(LocalProfile.DirectoryFor(root.Path, "zeta"));
         Directory.CreateDirectory(LocalProfile.DirectoryFor(root.Path, "alice"));
-        Assert.Equal(new[] { "default", "alice", "zeta" }, LocalProfile.Discover(root.Path));
+        Assert.Equal(SortedProfiles, LocalProfile.Discover(root.Path));
         Assert.Empty(Directory.EnumerateFileSystemEntries(LocalProfile.DirectoryFor(root.Path, "alice")));
     }
 
@@ -34,7 +38,7 @@ public sealed class ProfileDiscoveryTests
             Directory.CreateDirectory(System.IO.Path.Combine(parent, name));
         File.WriteAllText(System.IO.Path.Combine(parent, "profile-file"), "not a directory");
         Directory.CreateDirectory(System.IO.Path.Combine(parent, "profile-ok"));
-        Assert.Equal(new[] { "default", "ok" }, LocalProfile.Discover(root.Path));
+        Assert.Equal(ValidProfiles, LocalProfile.Discover(root.Path));
     }
 
     [Fact]

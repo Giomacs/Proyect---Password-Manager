@@ -7,7 +7,7 @@ internal static class AuthenticationDelay
     internal const long MaximumSeconds = 157_680_000; // 5 * 365 days
     internal static TimeSpan ForFailures(int failures)
     {
-        if (failures < 0) throw new ArgumentOutOfRangeException(nameof(failures));
+        ArgumentOutOfRangeException.ThrowIfNegative(failures);
         long seconds = failures switch
         {
             <= 2 => 0, 3 => 5, 4 => 15, 5 => 30, 6 => 60, 7 => 120,

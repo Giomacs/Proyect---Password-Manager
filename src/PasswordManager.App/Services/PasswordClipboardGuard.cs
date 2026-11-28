@@ -8,7 +8,7 @@ namespace PasswordManager.App.Services;
 /// <summary>Copies UTF-16 directly to Windows, with no managed password string.
 /// Clears matching clipboard text using a per-copy keyed fingerprint.
 /// The clipboard is read only into a bounded temporary buffer, never a string.</summary>
-internal sealed class PasswordClipboardGuard : IDisposable
+internal sealed partial class PasswordClipboardGuard : IDisposable
 {
     private const uint UnicodeText = 13;
     private const uint MoveableZeroed = 0x0042; // GMEM_MOVEABLE | GMEM_ZEROINIT
@@ -212,33 +212,33 @@ internal sealed class PasswordClipboardGuard : IDisposable
         _timer.Tick -= OnElapsed;
     }
 
-    [DllImport("user32.dll", SetLastError = true)]
+    [LibraryImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool OpenClipboard(IntPtr hwnd);
-    [DllImport("user32.dll", SetLastError = true)]
+    private static partial bool OpenClipboard(IntPtr hwnd);
+    [LibraryImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool CloseClipboard();
-    [DllImport("user32.dll", SetLastError = true)]
+    private static partial bool CloseClipboard();
+    [LibraryImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool EmptyClipboard();
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern IntPtr SetClipboardData(uint format, IntPtr memory);
-    [DllImport("user32.dll", EntryPoint = "RegisterClipboardFormatW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
-    private static extern uint RegisterClipboardFormat(string format);
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern IntPtr GetClipboardData(uint format);
-    [DllImport("user32.dll")]
+    private static partial bool EmptyClipboard();
+    [LibraryImport("user32.dll", SetLastError = true)]
+    private static partial IntPtr SetClipboardData(uint format, IntPtr memory);
+    [LibraryImport("user32.dll", EntryPoint = "RegisterClipboardFormatW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    private static partial uint RegisterClipboardFormat(string format);
+    [LibraryImport("user32.dll", SetLastError = true)]
+    private static partial IntPtr GetClipboardData(uint format);
+    [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool IsClipboardFormatAvailable(uint format);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern nuint GlobalSize(IntPtr memory);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern IntPtr GlobalAlloc(uint flags, nuint bytes);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern IntPtr GlobalLock(IntPtr memory);
-    [DllImport("kernel32.dll", SetLastError = true)]
+    private static partial bool IsClipboardFormatAvailable(uint format);
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    private static partial nuint GlobalSize(IntPtr memory);
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    private static partial IntPtr GlobalAlloc(uint flags, nuint bytes);
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    private static partial IntPtr GlobalLock(IntPtr memory);
+    [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GlobalUnlock(IntPtr memory);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern IntPtr GlobalFree(IntPtr memory);
+    private static partial bool GlobalUnlock(IntPtr memory);
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    private static partial IntPtr GlobalFree(IntPtr memory);
 }

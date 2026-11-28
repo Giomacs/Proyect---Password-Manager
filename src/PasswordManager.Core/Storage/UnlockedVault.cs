@@ -466,8 +466,7 @@ public sealed class UnlockedVault : IDisposable
 
     private void EnsureOpen()
     {
-        if (_disposed)
-            throw new ObjectDisposedException(nameof(UnlockedVault));
+        ObjectDisposedException.ThrowIf(_disposed, this);
         _store.RequireOwner();
         if (!StringComparer.Ordinal.Equals(_authenticationFingerprint, _authentication.Fingerprint()))
             throw new InvalidDataException("Authentication state changed.");

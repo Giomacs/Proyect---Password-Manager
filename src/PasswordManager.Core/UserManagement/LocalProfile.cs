@@ -6,6 +6,8 @@ namespace PasswordManager.Core.UserManagement;
 /// <summary>Local profile names are identifiers, never caller-supplied paths.</summary>
 public static class LocalProfile
 {
+    private static readonly string[] DefaultProfilePrefix = ["default"];
+
     public static string Normalize(string name)
     {
         ArgumentNullException.ThrowIfNull(name);
@@ -68,7 +70,7 @@ public static class LocalProfile
             }
         }
         catch (DirectoryNotFoundException) when (!Directory.Exists(directory)) { }
-        return new[] { "default" }.Concat(names.Where(name => name != "default")).ToArray();
+        return DefaultProfilePrefix.Concat(names.Where(name => name != "default")).ToArray();
     }
 
     internal static string CurrentOwner()

@@ -5,7 +5,7 @@ using PasswordManager.Core.Validation;
 namespace PasswordManager.Core.Security;
 
 /// <summary>Windows process-scoped protection for an idle vault key.</summary>
-internal sealed class ProtectedVaultKey : IDisposable
+internal sealed partial class ProtectedVaultKey : IDisposable
 {
     private readonly byte[] _protected = GC.AllocateArray<byte>(ValidationLimits.VaultKeyBytes, pinned: true);
     private bool _disposed;
@@ -74,11 +74,11 @@ internal sealed class ProtectedVaultKey : IDisposable
     private void Clear() { CryptographicOperations.ZeroMemory(_protected); _disposed = true; }
     ~ProtectedVaultKey() { if (_protected is not null) Clear(); }
 
-    [DllImport("crypt32.dll", SetLastError = true)]
+    [LibraryImport("crypt32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool CryptProtectMemory(IntPtr data, uint length, uint flags);
+    private static partial bool CryptProtectMemory(IntPtr data, uint length, uint flags);
 
-    [DllImport("crypt32.dll", SetLastError = true)]
+    [LibraryImport("crypt32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool CryptUnprotectMemory(IntPtr data, uint length, uint flags);
+    private static partial bool CryptUnprotectMemory(IntPtr data, uint length, uint flags);
 }

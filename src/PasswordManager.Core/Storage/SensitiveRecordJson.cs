@@ -46,7 +46,7 @@ internal static class SensitiveRecordJson
         public Span<byte> GetSpan(int sizeHint = 0) { Ensure(sizeHint); return _data.AsSpan(_written); }
         private void Ensure(int sizeHint)
         {
-            if (sizeHint < 0) throw new ArgumentOutOfRangeException(nameof(sizeHint));
+            ArgumentOutOfRangeException.ThrowIfNegative(sizeHint);
             int required = checked(_written + Math.Max(1, sizeHint));
             if (required > CapacityLimit) throw new ArgumentException("Credential exceeds its maximum size.");
             if (required <= _data.Length) return;
